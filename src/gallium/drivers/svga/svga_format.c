@@ -44,6 +44,7 @@ static const struct vgpu10_format_entry format_conversion_table[] =
    /* Gallium format                    SVGA3D vertex format        SVGA3D pixel format          SVGA3D texbuf view format    Flags */
    [ PIPE_FORMAT_B8G8R8A8_UNORM ] =        { SVGA3D_B8G8R8A8_UNORM,      SVGA3D_B8G8R8A8_UNORM,       SVGA3D_B8G8R8A8_UNORM,       TF_GEN_MIPS },
    [ PIPE_FORMAT_B8G8R8X8_UNORM ] =        { SVGA3D_FORMAT_INVALID,      SVGA3D_B8G8R8X8_UNORM,       SVGA3D_B8G8R8X8_UNORM,       TF_GEN_MIPS },
+   [ PIPE_FORMAT_R8G8B8X8_UNORM ] =        { SVGA3D_FORMAT_INVALID,      SVGA3D_R8G8B8A8_UNORM,       SVGA3D_R8G8B8A8_UNORM,       TF_GEN_MIPS },
    [ PIPE_FORMAT_B5G5R5A1_UNORM ] =        { SVGA3D_FORMAT_INVALID,      SVGA3D_B5G5R5A1_UNORM,       SVGA3D_B5G5R5A1_UNORM,       TF_GEN_MIPS },
    [ PIPE_FORMAT_B5G6R5_UNORM ] =          { SVGA3D_FORMAT_INVALID,      SVGA3D_B5G6R5_UNORM,         SVGA3D_B5G6R5_UNORM,         TF_GEN_MIPS },
    [ PIPE_FORMAT_R10G10B10A2_UNORM ] =     { SVGA3D_R10G10B10A2_UNORM,   SVGA3D_R10G10B10A2_UNORM,    SVGA3D_R10G10B10A2_UNORM,    TF_GEN_MIPS | TF_UAV },
@@ -2223,6 +2224,7 @@ svga_is_format_supported(struct pipe_screen *screen,
       case SVGA3D_B8G8R8X8_UNORM_SRGB:
       case SVGA3D_B8G8R8A8_UNORM_SRGB:
       case SVGA3D_R8G8B8A8_UNORM_SRGB:
+      case SVGA3D_R8G8B8A8_UNORM: /* Android renders RGBA */
          break;
 
       /* Often unsupported/problematic. This means we end up with the same
@@ -2351,6 +2353,7 @@ svga_is_dx_format_supported(struct pipe_screen *screen,
       case SVGA3D_B8G8R8X8_UNORM_SRGB:
       case SVGA3D_B8G8R8A8_UNORM_SRGB:
       case SVGA3D_R8G8B8A8_UNORM_SRGB:
+      case SVGA3D_R8G8B8A8_UNORM: /* Android renders RGBA */
          break;
 
       /* Often unsupported/problematic. This means we end up with the same
