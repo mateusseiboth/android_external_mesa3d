@@ -118,15 +118,19 @@ static uint64_t si_dec_buf_address(struct si_video_dec *vid, struct si_resource 
    return vid->ws->buffer_get_reloc_offset(buf->buf) | (reloc_idx * 4) << 32;
 }
 
+/* The format is the video buffer's: multi_plane_format is only set on textures that radeonsi
+ * allocated, and an imported NV12 dmabuf would count as one plane.
+ */
 static void si_dec_fill_surface(struct si_video_dec *vid, struct pipe_resource *res,
-                                unsigned usage, struct ac_video_surface *surf)
+                                enum pipe_format format, unsigned usage,
+                                struct ac_video_surface *surf)
 {
    struct si_screen *sscreen = (struct si_screen *)vid->screen;
    struct si_texture *tex = (struct si_texture *)res;
 
-   surf->format = tex->multi_plane_format;
+   surf->format = format;
    surf->size += tex->buffer.buf->size;
-   surf->num_planes = util_format_get_num_planes(tex->multi_plane_format);
+   surf->num_planes = util_format_get_num_planes(format);
 
    for (uint32_t i = 0; i < surf->num_planes; i++) {
       assert(tex);
@@ -349,7 +353,7 @@ static void decode_cmd_init(struct si_video_dec *vid, struct pipe_picture_desc *
    }
 
    si_dec_fill_surface(vid, ((struct vl_video_buffer *)target)->resources[0],
-                       RADEON_USAGE_READWRITE, &cmd->decode_surface);
+                       target->buffer_format, RADEON_USAGE_READWRITE, &cmd->decode_surface);
 
    memset(vid->bs_ptr, 0, cmd->bitstream_size - vid->bs_size);
    vid->ws->buffer_unmap(vid->ws, vid->bs_buffers[vid->cur_buffer]->buf);
@@ -436,7 +440,7 @@ static int decode_cmd_build(struct si_video_dec *vid, struct pipe_picture_desc *
          vid->dec->param.max_height = vid->base.height;
          cmd->dpb_resize = true;
       }
-      si_dec_fill_surface(vid, &vid->dpb_buffer->b.b, RADEON_USAGE_READWRITE, &cmd->ref_surfaces[0]);
+      si_dec_fill_surface(vid, &vid->dpb_buffer->b.b, cmd->decode_surface.format, RADEON_USAGE_READWRITE, &cmd->ref_surfaces[0]);
    }
 
    if (cmd->tier == AC_VIDEO_DEC_TIER2) {
@@ -470,7 +474,7 @@ static int decode_cmd_build(struct si_video_dec *vid, struct pipe_picture_desc *
                return -ENOMEM;
             vid->dpb[ref_id] = ref;
          }
-         si_dec_fill_surface(vid, ref, RADEON_USAGE_READWRITE, &cmd->ref_surfaces[i]);
+         si_dec_fill_surface(vid, ref, cmd->decode_surface.format, RADEON_USAGE_READWRITE, &cmd->ref_surfaces[i]);
       }
    }
 
@@ -591,7 +595,7 @@ static int si_dec_h264(struct si_video_dec *vid, struct pipe_video_buffer *targe
                   h264->used_for_reference_flags |= (1 << (2 * j + 1));
                h264->curr_pic_ref_frame_num++;
                si_dec_fill_surface(vid, ((struct vl_video_buffer *)pic->ref[j])->resources[0],
-                                   RADEON_USAGE_READWRITE, &cmd.ref_surfaces[cmd.num_refs]);
+                                   pic->ref[j]->buffer_format, RADEON_USAGE_READWRITE, &cmd.ref_surfaces[cmd.num_refs]);
                cmd.ref_id[cmd.num_refs++] = i;
                found = true;
             }
@@ -748,7 +752,7 @@ static int si_dec_h265(struct si_video_dec *vid, struct pipe_video_buffer *targe
                h265->ref_poc_list[j] = pic->PicOrderCntVal[j];
                h265->ref_pic_id_list[j] = i;
                si_dec_fill_surface(vid, ((struct vl_video_buffer *)pic->ref[j])->resources[0],
-                                   RADEON_USAGE_READWRITE, &cmd.ref_surfaces[cmd.num_refs]);
+                                   pic->ref[j]->buffer_format, RADEON_USAGE_READWRITE, &cmd.ref_surfaces[cmd.num_refs]);
                cmd.ref_id[cmd.num_refs++] = i;
                valid_ref = j;
                found = true;
@@ -924,7 +928,7 @@ static int si_dec_vp9(struct si_video_dec *vid, struct pipe_video_buffer *target
             if (vid->render_pic_list[i] == pic->ref[j]) {
                vp9->ref_frame_id_list[j] = i;
                si_dec_fill_surface(vid, ((struct vl_video_buffer *)pic->ref[j])->resources[0],
-                                   RADEON_USAGE_READWRITE, &cmd.ref_surfaces[cmd.num_refs]);
+                                   pic->ref[j]->buffer_format, RADEON_USAGE_READWRITE, &cmd.ref_surfaces[cmd.num_refs]);
                cmd.ref_id[cmd.num_refs++] = i;
                valid_ref = j;
                found = true;
@@ -1140,7 +1144,7 @@ static int si_dec_av1(struct si_video_dec *vid, struct pipe_video_buffer *target
             if (vid->render_pic_list[i] == pic->ref[j]) {
                av1->ref_frame_id_list[j] = i;
                si_dec_fill_surface(vid, ((struct vl_video_buffer *)pic->ref[j])->resources[0],
-                                   RADEON_USAGE_READWRITE, &cmd.ref_surfaces[cmd.num_refs]);
+                                   pic->ref[j]->buffer_format, RADEON_USAGE_READWRITE, &cmd.ref_surfaces[cmd.num_refs]);
                cmd.ref_id[cmd.num_refs++] = i;
                valid_ref = j;
                found = true;
@@ -1158,7 +1162,7 @@ static int si_dec_av1(struct si_video_dec *vid, struct pipe_video_buffer *target
    /* Film grain is applied to decode target only. */
    if (cmd.tier == AC_VIDEO_DEC_TIER3 && pic->film_grain_target) {
       si_dec_fill_surface(vid, ((struct vl_video_buffer *)target)->resources[0],
-                          RADEON_USAGE_READWRITE, &cmd.ref_surfaces[cmd.num_refs]);
+                          target->buffer_format, RADEON_USAGE_READWRITE, &cmd.ref_surfaces[cmd.num_refs]);
       cmd.ref_id[cmd.num_refs++] = av1->cur_id;
    }
 
