@@ -376,7 +376,10 @@ nv50_miptree_create(struct pipe_screen *pscreen,
    }
    bo_config.nv50.tile_mode = mt->level[0].tile_mode;
 
-   if (!bo_config.nv50.memtype && (pt->bind & PIPE_BIND_SHARED))
+   /* A shared linear buffer the display may show stays in video memory, where
+    * the display pins it: see nvc0_miptree_create (#229). */
+   const bool scanout = pt->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_CURSOR);
+   if (!bo_config.nv50.memtype && (pt->bind & PIPE_BIND_SHARED) && !scanout)
       mt->base.domain = NOUVEAU_BO_GART;
    else
       mt->base.domain = NV_VRAM_DOMAIN(nouveau_screen(pscreen));

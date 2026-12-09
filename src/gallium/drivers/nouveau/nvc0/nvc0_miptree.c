@@ -528,7 +528,17 @@ nvc0_miptree_create(struct pipe_screen *pscreen,
    }
    bo_config.nvc0.tile_mode = mt->level[0].tile_mode;
 
-   if (!bo_config.nvc0.memtype && (pt->usage == PIPE_USAGE_STAGING || pt->bind & PIPE_BIND_SHARED))
+   /* A shared linear buffer the display may show (the mouse pointer on the
+    * cursor plane, a window put on a plane) is made in video memory, like
+    * the tiled ones. The kernel pins what the display shows in video memory
+    * and refuses to move a pinned buffer: one made in GART was moved to video
+    * memory by the pin, and every draw that read it in GART while it was on
+    * screen failed with EINVAL ("fail ttm_validate"). SurfaceFlinger lost
+    * the whole frame each time it composed the pointer with the GPU, the
+    * screen went back to an older frame and flickered (#229). */
+   const bool scanout = pt->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_CURSOR);
+   if (!bo_config.nvc0.memtype &&
+       (pt->usage == PIPE_USAGE_STAGING || (pt->bind & PIPE_BIND_SHARED && !scanout)))
       mt->base.domain = NOUVEAU_BO_GART;
    else
       mt->base.domain = NV_VRAM_DOMAIN(nouveau_screen(pscreen));
