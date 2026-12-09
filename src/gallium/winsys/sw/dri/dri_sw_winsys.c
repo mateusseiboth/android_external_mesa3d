@@ -68,6 +68,8 @@ struct dri_sw_displaytarget
    int fd;
    int offset;
    size_t size;
+   /* The dma-buf's mapping takes writes (it was exported read-write). */
+   bool writable;
    bool unbacked;
 };
 
@@ -223,8 +225,10 @@ dri_sw_displaytarget_destroy(struct sw_winsys *ws,
 
    if (dri_sw_dt->unbacked) {}
    else if (dri_sw_dt->fd >= 0) {
-      if (dri_sw_dt->mapped)
-         ws->displaytarget_unmap(ws, dt);
+#if DETECT_OS_POSIX
+      if (dri_sw_dt->data)
+         munmap(dri_sw_dt->data, dri_sw_dt->size);
+#endif
       close(dri_sw_dt->fd);
    } else if (dri_sw_dt->shmid >= 0) {
 #ifdef HAVE_SYS_SHM_H
@@ -238,6 +242,38 @@ dri_sw_displaytarget_destroy(struct sw_winsys *ws,
    FREE(dri_sw_dt);
 }
 
+#if DETECT_OS_POSIX
+/* Maps an imported dma-buf once, for as long as the display target lives:
+ * softpipe maps a texture it samples while a transfer may hold it mapped too,
+ * and a mapping per map call leaked the first one and unmapped under the other.
+ */
+static bool
+dri_sw_map_dmabuf(struct dri_sw_displaytarget *dri_sw_dt)
+{
+   off_t size = lseek(dri_sw_dt->fd, 0, SEEK_END);
+   lseek(dri_sw_dt->fd, 0, SEEK_SET);
+   if (size < 1) {
+      fprintf(stderr, "dmabuf import failed: fd has no data\n");
+      return false;
+   }
+
+   /* A dma-buf exported read-only maps for reading only. */
+   void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                     dri_sw_dt->fd, 0);
+   dri_sw_dt->writable = data != MAP_FAILED;
+   if (data == MAP_FAILED)
+      data = mmap(NULL, size, PROT_READ, MAP_SHARED, dri_sw_dt->fd, 0);
+   if (data == MAP_FAILED) {
+      fprintf(stderr, "dmabuf import failed to mmap: %s\n", strerror(errno));
+      return false;
+   }
+
+   dri_sw_dt->size = size;
+   dri_sw_dt->data = data;
+   return true;
+}
+#endif
+
 static void *
 dri_sw_displaytarget_map(struct sw_winsys *ws,
                          struct sw_displaytarget *dt,
@@ -249,31 +285,13 @@ dri_sw_displaytarget_map(struct sw_winsys *ws,
       return dri_sw_dt->mapped;
 #if DETECT_OS_POSIX
    if (dri_sw_dt->fd > -1) {
-      bool success = false;
-      if (!success) {
-         /* if this fails, it's a dmabuf that wasn't exported by us,
-          * so it doesn't have the header that we're looking for
-          */
-         off_t size = lseek(dri_sw_dt->fd, 0, SEEK_END);
-         lseek(dri_sw_dt->fd, 0, SEEK_SET);
-         if (size < 1) {
-            fprintf(stderr, "dmabuf import failed: fd has no data\n");
-            return NULL;
-         }
-         unsigned prot = 0;
-         if (flags & PIPE_MAP_READ)
-            prot |= PROT_READ;
-         if (flags & PIPE_MAP_WRITE)
-            prot |= PROT_WRITE;
-         dri_sw_dt->size = size;
-         dri_sw_dt->data = mmap(NULL, dri_sw_dt->size, prot, MAP_SHARED, dri_sw_dt->fd, 0);
-         if (dri_sw_dt->data == MAP_FAILED) {
-            dri_sw_dt->data = NULL;
-            fprintf(stderr, "dmabuf import failed to mmap: %s\n", strerror(errno));
-         } else
-            dri_sw_dt->mapped = ((uint8_t*)dri_sw_dt->data) + dri_sw_dt->offset;
-      } else
-         dri_sw_dt->mapped = ((uint8_t*)dri_sw_dt->data) + dri_sw_dt->offset;
+      if (!dri_sw_dt->data && !dri_sw_map_dmabuf(dri_sw_dt))
+         return NULL;
+      if ((flags & PIPE_MAP_WRITE) && !dri_sw_dt->writable) {
+         fprintf(stderr, "dmabuf import is read-only, cannot map it for writing\n");
+         return NULL;
+      }
+      dri_sw_dt->mapped = ((uint8_t*)dri_sw_dt->data) + dri_sw_dt->offset;
    } else
 #endif
    if (dri_sw_dt->front_private && (flags & PIPE_MAP_READ)) {
@@ -296,13 +314,9 @@ dri_sw_displaytarget_unmap(struct sw_winsys *ws,
       dri_sw_dt->map_flags = 0;
       return;
    }
-#if DETECT_OS_POSIX
-   if (dri_sw_dt->fd > -1) {
-      munmap(dri_sw_dt->data, dri_sw_dt->size);
-      dri_sw_dt->data = NULL;
-   } else
-#endif
-   if (dri_sw_dt->front_private && (dri_sw_dt->map_flags & PIPE_MAP_WRITE)) {
+   /* An imported dma-buf stays mapped until the display target goes. */
+   if (dri_sw_dt->fd < 0 &&
+       dri_sw_dt->front_private && (dri_sw_dt->map_flags & PIPE_MAP_WRITE)) {
       struct dri_sw_winsys *dri_sw_ws = dri_sw_winsys(ws);
       dri_sw_ws->lf->put_image2((void *)dri_sw_dt->front_private, dri_sw_dt->data, 0, 0, dri_sw_dt->width, dri_sw_dt->height, dri_sw_dt->stride);
    }
@@ -317,12 +331,29 @@ dri_sw_displaytarget_from_handle(struct sw_winsys *winsys,
                                  unsigned *stride)
 {
 #if DETECT_OS_POSIX
-   int fd = os_dupfd_cloexec(whandle->handle);
-   struct sw_displaytarget *sw = dri_sw_displaytarget_create(winsys, templ->usage, templ->format, templ->width0, templ->height0, 64, NULL, stride);
-   struct dri_sw_displaytarget *dri_sw_dt = dri_sw_displaytarget(sw);
-   dri_sw_dt->fd = fd;
+   /* No memory of our own: the dma-buf is mapped on the first map. */
+   struct dri_sw_displaytarget *dri_sw_dt = CALLOC_STRUCT(dri_sw_displaytarget);
+   if (!dri_sw_dt)
+      return NULL;
+
+   dri_sw_dt->fd = os_dupfd_cloexec(whandle->handle);
+   if (dri_sw_dt->fd < 0) {
+      FREE(dri_sw_dt);
+      return NULL;
+   }
+
+   dri_sw_dt->format = templ->format;
+   dri_sw_dt->width = templ->width0;
+   dri_sw_dt->height = templ->height0;
+   /* The buffer's own row pitch: a pitch of ours, rounded up to 64 bytes,
+    * read a packed buffer (a dumb buffer 1366 pixels wide) slanted. */
+   dri_sw_dt->stride = whandle->stride ? whandle->stride :
+      align(util_format_get_stride(templ->format, templ->width0), 64);
    dri_sw_dt->offset = whandle->offset;
-   return sw;
+   dri_sw_dt->shmid = -1;
+
+   *stride = dri_sw_dt->stride;
+   return (struct sw_displaytarget *)dri_sw_dt;
 #else
    assert(0);
    return NULL;

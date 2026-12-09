@@ -35,6 +35,7 @@
 #include "util/u_video.h"
 #include "util/os_misc.h"
 #include "util/os_time.h"
+#include "util/detect_os.h"
 #include "pipe/p_defines.h"
 #include "pipe/p_screen.h"
 #include "draw/draw_context.h"
@@ -47,6 +48,10 @@
 #include "sp_context.h"
 #include "sp_fence.h"
 #include "sp_public.h"
+
+#if DETECT_OS_LINUX
+#include "drm-uapi/drm.h"
+#endif
 
 static const struct debug_named_value sp_debug_options[] = {
    {"vs",        SP_DBG_VS,         "dump vertex shader assembly to stderr"},
@@ -249,6 +254,15 @@ softpipe_init_screen_caps(struct softpipe_screen *sp_screen)
    struct pipe_caps *caps = (struct pipe_caps *)&sp_screen->base.caps;
 
    u_init_pipe_screen_caps(&sp_screen->base, 0);
+
+#if DETECT_OS_LINUX
+   /* A dma-buf is drawn and sampled in place: the dri_sw winsys maps it, the
+    * kms_dri one imports it into its DRM device. Without a GPU, Android hands
+    * every buffer over as one (EGLImages of AHardwareBuffers, the gralloc's
+    * gbm imports), and without import SurfaceFlinger could not draw.
+    */
+   caps->dmabuf = DRM_PRIME_CAP_IMPORT;
+#endif
 
    caps->npot_textures = true;
    caps->mixed_framebuffer_sizes = true;
