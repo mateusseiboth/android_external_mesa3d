@@ -406,6 +406,7 @@ nv50_miptree_from_handle(struct pipe_screen *pscreen,
 {
    struct nv50_miptree *mt;
    unsigned stride;
+   struct winsys_handle plane = *whandle;
 
    /* only supports 2D, non-mipmapped textures for the moment */
    if ((templ->target != PIPE_TEXTURE_2D &&
@@ -419,13 +420,18 @@ nv50_miptree_from_handle(struct pipe_screen *pscreen,
    if (!mt)
       return NULL;
 
-   mt->base.bo = nouveau_screen_bo_from_handle(pscreen, whandle, &stride);
+   /* A plane of a planar buffer (YV12, NV12) starts inside the buffer: the
+    * offset moves the texture's address, like nv84_video does for its
+    * planes. Without it SurfaceFlinger could not make a texture of a video
+    * frame and aborted (#229). */
+   plane.offset = 0;
+   mt->base.bo = nouveau_screen_bo_from_handle(pscreen, &plane, &stride);
    if (mt->base.bo == NULL) {
       FREE(mt);
       return NULL;
    }
    mt->base.domain = mt->base.bo->flags & NOUVEAU_BO_APER;
-   mt->base.address = mt->base.bo->offset;
+   mt->base.address = mt->base.bo->offset + whandle->offset;
 
    mt->base.base = *templ;
    pipe_reference_init(&mt->base.base.reference, 1);
