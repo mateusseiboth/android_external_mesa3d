@@ -513,11 +513,13 @@ nvc0_miptree_create(struct pipe_screen *pscreen,
    if (likely(bo_config.nvc0.memtype)) {
       nvc0_miptree_init_layout_tiled(mt, modifier);
    } else {
-      /* When modifiers are supplied, usage is zero. TODO: detect the
-       * modifiers+cursor case. */
-      if (pt->usage & PIPE_BIND_CURSOR)
+      /* The bind flags, not the usage, say what the buffer is for. The
+       * display takes the pitch of a linear surface in units of 256 bytes,
+       * and a linear buffer allocated with modifiers may be scanned out
+       * too. */
+      if (pt->bind & PIPE_BIND_CURSOR)
          pitch_align = 1;
-      else if ((pt->usage & PIPE_BIND_SCANOUT) || count > 0)
+      else if ((pt->bind & PIPE_BIND_SCANOUT) || count > 0)
          pitch_align = 256;
       else
          pitch_align = 128;
