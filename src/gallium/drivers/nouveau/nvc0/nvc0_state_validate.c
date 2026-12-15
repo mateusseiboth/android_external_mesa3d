@@ -1,4 +1,8 @@
+#include <inttypes.h>
+
 #include "util/format/u_format.h"
+#include "util/log.h"
+#include "util/u_atomic.h"
 #include "util/u_framebuffer.h"
 #include "util/u_math.h"
 #include "util/u_viewport.h"
@@ -140,6 +144,34 @@ validate_sample_locations(struct nvc0_context *nvc0)
       nvc0_validate_sample_locations(nvc0, ms);
 }
 
+/* A linear render target takes its pitch as its width, and the 3D engine
+ * needs the pitch and address in multiples of 128 bytes. One that breaks this
+ * traps the engine (RT_WIDTH_OVERRUN in the kernel log) and its channel is
+ * killed: name the surface, so a log shows which buffer it was (#340).
+ */
+static void
+nvc0_check_linear_rt(const struct nv50_surface *sf,
+                     const struct nv04_resource *res)
+{
+   static int logged;
+   const struct nv50_miptree *mt = nv50_miptree(sf->base.texture);
+   const unsigned pitch = mt->level[0].pitch;
+   const unsigned cpp = util_format_get_blocksize(sf->base.format);
+   const uint64_t address = res->address + sf->offset;
+   const uint64_t end = address - res->bo->offset + (uint64_t)pitch * sf->height;
+
+   if (pitch >= sf->width * cpp && pitch % 128 == 0 && address % 128 == 0 &&
+       end <= res->bo->size)
+      return;
+   if (p_atomic_inc_return(&logged) > 16)
+      return;
+
+   mesa_loge("nvc0: linear render target %ux%u %s pitch %u at 0x%" PRIx64
+             " ends at %" PRIu64 " of a %" PRIu64 " byte buffer, bind 0x%x",
+             sf->width, sf->height, util_format_short_name(sf->base.format),
+             pitch, address, end, res->bo->size, res->base.bind);
+}
+
 static void
 nvc0_validate_fb(struct nvc0_context *nvc0)
 {
@@ -194,6 +226,7 @@ nvc0_validate_fb(struct nvc0_context *nvc0)
             PUSH_DATA(push, 262144);
             PUSH_DATA(push, 1);
          } else {
+            nvc0_check_linear_rt(sf, res);
             PUSH_DATA(push, nv50_miptree(sf->base.texture)->level[0].pitch);
             PUSH_DATA(push, sf->height);
          }

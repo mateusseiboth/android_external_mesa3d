@@ -183,6 +183,10 @@ nvc0_emit_string_marker(struct pipe_context *pipe, const char *str, int len)
 static enum pipe_reset_status
 nvc0_get_device_reset_status(struct pipe_context *pipe)
 {
+   /* The kernel kills only the channel of the process whose commands made
+    * the GPU fault or hang. */
+   if (nvc0_context(pipe)->base.pushbuf->lost)
+      return PIPE_GUILTY_CONTEXT_RESET;
    return PIPE_NO_RESET;
 }
 
@@ -422,6 +426,7 @@ nvc0_create(struct pipe_screen *pscreen, void *priv, unsigned ctxflags)
       goto out_err;
    nvc0->base.kick_notify = nvc0_default_kick_notify;
    nvc0->base.pushbuf->rsvd_kick = 5;
+   nvc0->base.pushbuf->allow_lost = ctxflags & PIPE_CONTEXT_LOSE_CONTEXT_ON_RESET;
 
    ret = nouveau_bufctx_new(nvc0->base.client, 2, &nvc0->bufctx);
    if (!ret)

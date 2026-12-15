@@ -111,6 +111,11 @@ struct nouveau_pushbuf {
    uint32_t flags;
    uint32_t *cur;
    uint32_t *end;
+   /* The context asked to be told of a lost channel instead of ending the
+    * process (PIPE_CONTEXT_LOSE_CONTEXT_ON_RESET). */
+   bool allow_lost;
+   /* The kernel killed the channel: nothing submitted from here on runs. */
+   bool lost;
 };
 
 struct nouveau_pushbuf_refn {

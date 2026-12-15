@@ -19,6 +19,7 @@
 #include "util/os_mman.h"
 #include "util/simple_mtx.h"
 #include "util/u_atomic.h"
+#include "util/log.h"
 #include "util/u_memory.h"
 
 static FILE *nouveau_out = NULL;
@@ -1120,6 +1121,12 @@ pushbuf_dump(struct nouveau_device *dev,
 
    kpsh = krec->push;
    for (i = 0; i < krec->nr_push; i++, kpsh++) {
+      if (kpsh->bo_index >= (uint32_t)krec->nr_buffer) {
+         err("ch%d: psh %08x is not a buffer of this pushbuf\n", chid,
+             kpsh->bo_index);
+         continue;
+      }
+
       kref = krec->buffer + kpsh->bo_index;
       bo = (void *)(unsigned long)kref->user_priv;
       bgn = (uint32_t *)((char *)bo->map + kpsh->offset);
@@ -1143,6 +1150,31 @@ pushbuf_dump(struct nouveau_device *dev,
             err("\t0x%08x\n", *bgn++);
       }
    }
+}
+
+/* The kernel killed the channel after a GPU error (a fault, a trap, a hang the
+ * scheduler gave up on) and refuses every pushbuf from now on with -ENODEV.
+ * nouveau cannot make a new channel for a live context, so a context that did
+ * not ask to be told of a reset ends the process, like a non-robust context on
+ * radeonsi: carrying on would draw nothing, a frozen window or screen that
+ * never recovers. A robust context sees the reset through
+ * get_device_reset_status.
+ */
+static void
+pushbuf_lost(struct nouveau_pushbuf *push)
+{
+   if (push->lost)
+      return;
+   push->lost = true;
+
+   if (push->allow_lost) {
+      mesa_loge("nouveau: the kernel killed the GPU channel, the context is lost");
+      return;
+   }
+
+   mesa_loge("nouveau: the kernel killed the GPU channel and the context is "
+             "not robust, ending the process");
+   abort();
 }
 
 static int
@@ -1189,14 +1221,24 @@ pushbuf_submit(struct nouveau_pushbuf *push, struct nouveau_object *chan)
       ret = drmCommandWriteRead(drm->fd, DRM_NOUVEAU_GEM_PUSHBUF, &req, sizeof(req));
       nvpb->suffix0 = req.suffix0;
       nvpb->suffix1 = req.suffix1;
-      dev->vram_limit = (req.vram_available * nouveau_device(dev)->vram_limit_percent) / 100;
-      dev->gart_limit = (req.gart_available * nouveau_device(dev)->gart_limit_percent) / 100;
+
+      if (ret == -ENODEV) {
+         pushbuf_lost(push);
+         break;
+      }
 
       if (ret) {
          err("kernel rejected pushbuf: %s\n", strerror(-ret));
          pushbuf_dump(dev, krec, krec_id++, channel);
          break;
       }
+
+      /* Only a pushbuf the kernel took reports the free memory. A rejected
+       * one left both at zero: with limits of zero no buffer fit any more,
+       * not even the pushbuf's own, and its commands were queued with a
+       * bo_index made from a NULL kref, which pushbuf_dump then followed. */
+      dev->vram_limit = (req.vram_available * nouveau_device(dev)->vram_limit_percent) / 100;
+      dev->gart_limit = (req.gart_available * nouveau_device(dev)->gart_limit_percent) / 100;
 
       kref = krec->buffer;
       for (i = 0; i < krec->nr_buffer; i++, kref++) {
