@@ -1027,12 +1027,11 @@ droid_load_driver(_EGLDisplay *disp, bool swrast)
       return false;
 
    if (swrast && !disp->Options.Zink) {
-      /* Use kms swrast only with vgem / virtio_gpu.
-       * virtio-gpu fallbacks to software rendering when 3D features
-       * are unavailable since 6c5ab.
+      /* Use kms swrast only with vgem. A virtio-gpu without 3D (QEMU
+       * without virgl) draws as every other screen without a 3D GPU does on
+       * a PC, with swrast on the dma-bufs the gralloc gives (#358).
        */
-      if (strcmp(dri2_dpy->driver_name, "vgem") == 0 ||
-          strcmp(dri2_dpy->driver_name, "virtio_gpu") == 0) {
+      if (strcmp(dri2_dpy->driver_name, "vgem") == 0) {
          free(dri2_dpy->driver_name);
          dri2_dpy->driver_name = strdup("kms_swrast");
       } else {
@@ -1130,6 +1129,13 @@ droid_open_device(_EGLDisplay *disp, bool swrast)
                  device->nodes[node_type]);
          goto next;
       }
+
+      /* Opening a primary node while no process is DRM master makes this one
+       * master. The composer, which opens the card after SurfaceFlinger has
+       * set up EGL, could then set no mode and the screen stayed off (#358).
+       */
+      if (node_type == DRM_NODE_PRIMARY)
+         drmDropMaster(dri2_dpy->fd_render_gpu);
 
       /* If a vendor is explicitly provided, we use only that.
        * Otherwise we fall-back the first device that is supported.
