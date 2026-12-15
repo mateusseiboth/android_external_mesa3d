@@ -260,8 +260,13 @@ softpipe_init_screen_caps(struct softpipe_screen *sp_screen)
     * kms_dri one imports it into its DRM device. Without a GPU, Android hands
     * every buffer over as one (EGLImages of AHardwareBuffers, the gralloc's
     * gbm imports), and without import SurfaceFlinger could not draw.
+    * On a DRM device (the kms_dri winsys) a buffer is a dumb buffer, which
+    * exports as a dma-buf too. Without export gbm made dumb buffers with no
+    * fd, and the gralloc of a PC without a 3D GPU allocated nothing (#358).
     */
    caps->dmabuf = DRM_PRIME_CAP_IMPORT;
+   if (sp_screen->winsys->get_fd)
+      caps->dmabuf |= DRM_PRIME_CAP_EXPORT;
 #endif
 
    caps->npot_textures = true;
