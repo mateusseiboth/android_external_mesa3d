@@ -127,6 +127,17 @@ struct nvc0_screen {
    struct nouveau_object *copy;
    struct nouveau_object *compute;
    struct nouveau_object *nvsw;
+
+   /* #340 diagnostics only: the zeta the channel's 3D state has enabled,
+    * as last emitted, and the BO that backs it.
+    */
+   struct {
+      uint64_t address;
+      uint64_t bo_start, bo_end;
+      const char *path;
+      bool enabled;
+      bool freed;
+   } diag_zeta;
 };
 
 static inline struct nvc0_screen *
@@ -145,6 +156,9 @@ bool nvc0_blitter_create(struct nvc0_screen *);
 void nvc0_blitter_destroy(struct nvc0_screen *);
 
 void nvc0_screen_make_buffers_resident(struct nvc0_screen *);
+
+/* nvc0_state_validate.c, #340 diagnostics */
+void nvc0_diag_zeta_free(struct nvc0_screen *, const struct nouveau_bo *);
 
 int nvc0_screen_tic_alloc(struct nvc0_screen *, void *);
 int nvc0_screen_tsc_alloc(struct nvc0_screen *, void *);

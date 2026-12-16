@@ -333,6 +333,7 @@ nvc0_clear_render_target_internal(struct pipe_context *pipe,
       PUSH_DATA(push, mt->layer_stride >> 2);
       PUSH_DATA(push, dst->first_layer);
       IMMED_NVC0(push, NVC0_3D(MULTISAMPLE_MODE), mt->ms_mode);
+      nvc0_diag_zeta_kept(nvc0, "clear_render_target", sf);
    } else {
       if (res->base.target == PIPE_BUFFER) {
          PUSH_DATA(push, 262144);
@@ -349,6 +350,7 @@ nvc0_clear_render_target_internal(struct pipe_context *pipe,
 
       IMMED_NVC0(push, NVC0_3D(ZETA_ENABLE), 0);
       IMMED_NVC0(push, NVC0_3D(MULTISAMPLE_MODE), 0);
+      nvc0_diag_zeta_off(nvc0);
 
       /* tiled textures don't have to be fenced, they're not mapped directly */
       nvc0_resource_fence(nvc0, res, NOUVEAU_BO_WR);
@@ -620,6 +622,7 @@ nvc0_clear_buffer(struct pipe_context *pipe,
 
    IMMED_NVC0(push, NVC0_3D(ZETA_ENABLE), 0);
    IMMED_NVC0(push, NVC0_3D(MULTISAMPLE_MODE), 0);
+   nvc0_diag_zeta_off(nvc0);
 
    IMMED_NVC0(push, NVC0_3D(COND_MODE), NVC0_3D_COND_MODE_ALWAYS);
 
@@ -695,6 +698,7 @@ nvc0_clear_depth_stencil_internal(struct pipe_context *pipe,
    BEGIN_NVC0(push, NVC0_3D(ZETA_BASE_LAYER), 1);
    PUSH_DATA (push, dst->first_layer);
    IMMED_NVC0(push, NVC0_3D(MULTISAMPLE_MODE), mt->ms_mode);
+   nvc0_diag_zeta_set(nvc0, "clear_depth_stencil", sf);
 
    if (!render_condition_enabled)
       IMMED_NVC0(push, NVC0_3D(COND_MODE), NVC0_3D_COND_MODE_ALWAYS);

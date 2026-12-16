@@ -5,6 +5,7 @@
 #include "util/u_atomic.h"
 #include "util/u_framebuffer.h"
 #include "util/u_math.h"
+#include "util/u_process.h"
 #include "util/u_viewport.h"
 
 #include "nvc0/nvc0_context.h"
@@ -172,6 +173,141 @@ nvc0_check_linear_rt(const struct nv50_surface *sf,
              pitch, address, end, res->bo->size, res->base.bind);
 }
 
+/* #340 diagnostics. GR traps ZETA_STORAGE_TYPE_MISMATCH when the address
+ * the 3D state uses as its zeta is mapped with a colour kind. Log the zeta
+ * the driver emits when its BO is not a depth kind, a colour clear that
+ * leaves a stale zeta enabled, and a zeta BO destroyed while the 3D state
+ * still has it enabled. Rate limited: a trap storm must not flood logcat.
+ */
+static bool
+nvc0_diag_ratelimit(int *count, int *n)
+{
+   *n = p_atomic_inc_return(count);
+   return *n <= 32 || *n % 1024 == 0;
+}
+
+/* Fermi to Maxwell PTE kinds: 0x01-0xc8 and 0xce-0xd7 are depth/stencil
+ * kinds. Pitch (0x00), the colour kinds and generic 0xfe are not.
+ */
+static bool
+nvc0_diag_is_z_kind(uint8_t kind)
+{
+   return (kind >= 0x01 && kind <= 0xc8) || (kind >= 0xce && kind <= 0xd7);
+}
+
+static void
+nvc0_diag_log_surface(const char *path, const char *what,
+                      const struct nv50_surface *sf)
+{
+   const struct nv04_resource *res = nv04_resource(sf->base.texture);
+
+   mesa_loge("nvc0 zeta 340: %s %s %s %ux%u at 0x%" PRIx64
+             " bo %u 0x%" PRIx64 "+0x%" PRIx64 " memtype 0x%02x",
+             path, what, util_format_short_name(sf->base.format),
+             sf->width, sf->height, res->address + sf->offset,
+             res->bo->handle, res->bo->offset, res->bo->size,
+             nouveau_bo_memtype(res->bo));
+}
+
+static void
+nvc0_diag_log_cbufs(const struct nvc0_context *nvc0, const char *path)
+{
+   const struct pipe_framebuffer_state *fb = &nvc0->framebuffer;
+
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      if (fb->cbufs[i].texture && nvc0->fb_cbufs[i])
+         nvc0_diag_log_surface(path, "fb cbuf",
+                               nv50_surface(nvc0->fb_cbufs[i]));
+   }
+}
+
+void
+nvc0_diag_zeta_set(struct nvc0_context *nvc0, const char *path,
+                   const struct nv50_surface *sf)
+{
+   static int count;
+   struct nvc0_screen *screen = nvc0->screen;
+   const struct nv04_resource *res = nv04_resource(sf->base.texture);
+   const uint8_t kind = nouveau_bo_memtype(res->bo);
+   int n;
+
+   screen->diag_zeta.address = res->address + sf->offset;
+   screen->diag_zeta.bo_start = res->bo->offset;
+   screen->diag_zeta.bo_end = res->bo->offset + res->bo->size;
+   screen->diag_zeta.path = path;
+   screen->diag_zeta.enabled = true;
+   screen->diag_zeta.freed = false;
+
+   if (nvc0_diag_is_z_kind(kind) || !nvc0_diag_ratelimit(&count, &n))
+      return;
+
+   mesa_loge("nvc0 zeta 340: #%d %s: %s enables a zeta whose memtype "
+             "0x%02x is not a depth kind", n, util_get_process_name(), path,
+             kind);
+   nvc0_diag_log_surface(path, "zeta", sf);
+   nvc0_diag_log_cbufs(nvc0, path);
+}
+
+void
+nvc0_diag_zeta_off(struct nvc0_context *nvc0)
+{
+   nvc0->screen->diag_zeta.enabled = false;
+}
+
+/* A colour clear that leaves ZETA_ENABLE as it was. */
+void
+nvc0_diag_zeta_kept(struct nvc0_context *nvc0, const char *path,
+                    const struct nv50_surface *sf)
+{
+   static int count;
+   const struct nvc0_screen *screen = nvc0->screen;
+   const struct nouveau_bo *bo = nv04_resource(sf->base.texture)->bo;
+   const bool overlap = bo->offset < screen->diag_zeta.bo_end &&
+                        screen->diag_zeta.bo_start < bo->offset + bo->size;
+   const bool fb_zeta = nvc0->framebuffer.zsbuf.texture != NULL;
+   int n;
+
+   if (!screen->diag_zeta.enabled)
+      return;
+   if (!overlap && fb_zeta && !screen->diag_zeta.freed)
+      return;
+   if (!nvc0_diag_ratelimit(&count, &n))
+      return;
+
+   mesa_loge("nvc0 zeta 340: #%d %s: %s leaves zeta 0x%" PRIx64
+             " from %s enabled: overlaps target %d, fb has zeta %d, "
+             "zeta destroyed %d, fb dirty %d",
+             n, util_get_process_name(), path, screen->diag_zeta.address,
+             screen->diag_zeta.path, overlap, fb_zeta,
+             screen->diag_zeta.freed,
+             !!(nvc0->dirty_3d & NVC0_NEW_3D_FRAMEBUFFER));
+   nvc0_diag_log_surface(path, "target", sf);
+   nvc0_diag_log_cbufs(nvc0, path);
+}
+
+void
+nvc0_diag_zeta_free(struct nvc0_screen *screen, const struct nouveau_bo *bo)
+{
+   static int count;
+   const uint64_t address = screen->diag_zeta.address;
+   const struct nvc0_context *cur = screen->cur_ctx;
+   int n;
+
+   if (!bo || !screen->diag_zeta.enabled ||
+       address < bo->offset || address >= bo->offset + bo->size)
+      return;
+   screen->diag_zeta.freed = true;
+   if (!nvc0_diag_ratelimit(&count, &n))
+      return;
+
+   mesa_loge("nvc0 zeta 340: #%d %s: destroys bo %u 0x%" PRIx64 "+0x%" PRIx64
+             " memtype 0x%02x while zeta 0x%" PRIx64 " from %s is enabled, "
+             "fb dirty %d",
+             n, util_get_process_name(), bo->handle, bo->offset, bo->size,
+             nouveau_bo_memtype(bo), address, screen->diag_zeta.path,
+             cur ? !!(cur->dirty_3d & NVC0_NEW_3D_FRAMEBUFFER) : -1);
+}
+
 static void
 nvc0_validate_fb(struct nvc0_context *nvc0)
 {
@@ -272,6 +408,7 @@ nvc0_validate_fb(struct nvc0_context *nvc0)
       PUSH_DATA (push, sf->base.first_layer);
 
       ms_mode = mt->ms_mode;
+      nvc0_diag_zeta_set(nvc0, "validate_fb", sf);
 
       if (mt->base.status & NOUVEAU_BUFFER_STATUS_GPU_READING)
          serialize = true;
@@ -282,6 +419,7 @@ nvc0_validate_fb(struct nvc0_context *nvc0)
    } else {
        BEGIN_NVC0(push, NVC0_3D(ZETA_ENABLE), 1);
       PUSH_DATA (push, 0);
+      nvc0_diag_zeta_off(nvc0);
    }
 
    if (nr_cbufs == 0 && !fb->zsbuf.texture) {

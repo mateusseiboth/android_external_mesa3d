@@ -2,6 +2,7 @@
 
 #include "pipe/p_context.h"
 #include "nvc0/nvc0_resource.h"
+#include "nvc0/nvc0_screen.h"
 #include "nouveau_context.h"
 #include "nouveau_screen.h"
 
@@ -34,10 +35,12 @@ nvc0_resource_create_with_modifiers(struct pipe_screen *screen,
 static void
 nvc0_resource_destroy(struct pipe_screen *pscreen, struct pipe_resource *res)
 {
-   if (res->target == PIPE_BUFFER)
+   if (res->target == PIPE_BUFFER) {
       nouveau_buffer_destroy(pscreen, res);
-   else
-      nv50_miptree_destroy(pscreen, res);
+      return;
+   }
+   nvc0_diag_zeta_free(nvc0_screen(pscreen), nv04_resource(res)->bo);
+   nv50_miptree_destroy(pscreen, res);
 }
 
 static void

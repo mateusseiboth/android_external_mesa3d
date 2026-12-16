@@ -375,6 +375,11 @@ bool nvc0_state_validate(struct nvc0_context *, uint32_t,
                          struct nvc0_state_validate *, int, uint32_t *,
                          struct nouveau_bufctx *);
 bool nvc0_state_validate_3d(struct nvc0_context *, uint32_t);
+void nvc0_diag_zeta_set(struct nvc0_context *, const char *path,
+                        const struct nv50_surface *);
+void nvc0_diag_zeta_off(struct nvc0_context *);
+void nvc0_diag_zeta_kept(struct nvc0_context *, const char *path,
+                         const struct nv50_surface *);
 
 /* nvc0_surface.c */
 extern void nvc0_clear(struct pipe_context *, unsigned buffers,
