@@ -23,6 +23,7 @@
 
 #include "vk_instance.h"
 
+#include "util/detect_os.h"
 #include "util/libdrm.h"
 #include "util/perf/cpu_trace.h"
 
@@ -40,6 +41,10 @@
 
 #ifndef _WIN32
 #include "dlfcn.h"
+
+#if DETECT_OS_ANDROID
+#include <cutils/properties.h>
+#endif
 #endif
 
 #define VERSION_IS_1_0(version) \
@@ -410,6 +415,20 @@ vk_instance_add_driver_trace_modes(struct vk_instance *instance,
    instance->trace_mode |= parse_debug_string(os_get_option("MESA_VK_TRACE"), modes);
 }
 
+#if DETECT_OS_ANDROID
+/* The render node of the GPU that drives the panel, set by the device (vendor.pc.gpu.render_node)
+ * so that Vulkan draws on the GPU gralloc allocates on. Empty when the device does not say.
+ */
+static bool
+is_other_than_android_render_node(const char *node, drmDevicePtr device)
+{
+   if (!node[0])
+      return false;
+   return !(device->available_nodes & (1 << DRM_NODE_RENDER)) ||
+          strcmp(device->nodes[DRM_NODE_RENDER], node) != 0;
+}
+#endif
+
 static VkResult
 enumerate_drm_physical_devices_locked(struct vk_instance *instance)
 {
@@ -420,9 +439,20 @@ enumerate_drm_physical_devices_locked(struct vk_instance *instance)
    if (max_devices < 1)
       return VK_SUCCESS;
 
+#if DETECT_OS_ANDROID
+   char render_node[PROPERTY_VALUE_MAX] = {0};
+   property_get("vendor.pc.gpu.render_node", render_node, "");
+#endif
+
    VkResult result;
    for (uint32_t i = 0; i < (uint32_t)max_devices; i++) {
       struct vk_physical_device *pdevice;
+
+#if DETECT_OS_ANDROID
+      if (is_other_than_android_render_node(render_node, devices[i]))
+         continue;
+#endif
+
       result = instance->physical_devices.try_create_for_drm(instance, devices[i], &pdevice);
 
       /* Incompatible DRM device, skip. */

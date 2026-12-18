@@ -1093,6 +1093,34 @@ droid_probe_device(_EGLDisplay *disp, bool swrast)
    return EGL_TRUE;
 }
 
+/* The render node of the GPU that drives the panel, set by the device
+ * (vendor.pc.gpu.render_node): the one gralloc allocates on. Two GPUs of the
+ * same driver cannot be told apart by drm.gpu.vendor_name. Returns false when
+ * it is unset or cannot be used, and the caller picks the device as before.
+ */
+static bool
+droid_open_property_node(_EGLDisplay *disp, bool swrast)
+{
+   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+   char node[PROPERTY_VALUE_MAX];
+
+   if (property_get("vendor.pc.gpu.render_node", node, NULL) <= 0)
+      return false;
+
+   dri2_dpy->fd_render_gpu = loader_open_device(node);
+   if (dri2_dpy->fd_render_gpu < 0) {
+      _eglLog(_EGL_WARNING, "%s() Failed to open DRM device %s", __func__, node);
+      return false;
+   }
+
+   if (droid_probe_device(disp, swrast))
+      return true;
+
+   close(dri2_dpy->fd_render_gpu);
+   dri2_dpy->fd_render_gpu = -1;
+   return false;
+}
+
 static EGLBoolean
 droid_open_device(_EGLDisplay *disp, bool swrast)
 {
@@ -1109,6 +1137,9 @@ droid_open_device(_EGLDisplay *disp, bool swrast)
 #else
    const unsigned node_type = swrast ? DRM_NODE_PRIMARY : DRM_NODE_RENDER;
 #endif
+
+   if (!swrast && droid_open_property_node(disp, swrast))
+      return EGL_TRUE;
 
    if (property_get("drm.gpu.vendor_name", vendor_buf, NULL) > 0)
       vendor_name = vendor_buf;
