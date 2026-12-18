@@ -312,6 +312,8 @@ nvc0_clear_render_target_internal(struct pipe_context *pipe,
    PUSH_DATAf(push, color->f[2]);
    PUSH_DATAf(push, color->f[3]);
 
+   nvc0_diag_scissor("clear_render_target", sf, dstx, dsty, width, height,
+                     width, height);
    BEGIN_NVC0(push, NVC0_3D(SCREEN_SCISSOR_HORIZ), 2);
    PUSH_DATA (push, ( width << 16) | dstx);
    PUSH_DATA (push, (height << 16) | dsty);
@@ -760,6 +762,8 @@ nvc0_clear(struct pipe_context *pipe, unsigned buffers,
       if (maxx <= minx || maxy <= miny)
          goto out;
 
+      nvc0_diag_scissor_fb(nvc0, "clear", minx, miny, maxx - minx,
+                           maxy - miny);
       BEGIN_NVC0(push, NVC0_3D(SCREEN_SCISSOR_HORIZ), 2);
       PUSH_DATA (push, minx | (maxx - minx) << 16);
       PUSH_DATA (push, miny | (maxy - miny) << 16);
@@ -825,6 +829,8 @@ nvc0_clear(struct pipe_context *pipe, unsigned buffers,
 
    /* restore screen scissor */
    if (scissor_state) {
+      nvc0_diag_scissor_fb(nvc0, "clear restore", 0, 0, fb->width,
+                           fb->height);
       BEGIN_NVC0(push, NVC0_3D(SCREEN_SCISSOR_HORIZ), 2);
       PUSH_DATA (push, fb->width << 16);
       PUSH_DATA (push, fb->height << 16);

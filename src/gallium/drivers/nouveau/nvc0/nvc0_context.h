@@ -380,6 +380,11 @@ void nvc0_diag_zeta_set(struct nvc0_context *, const char *path,
 void nvc0_diag_zeta_off(struct nvc0_context *);
 void nvc0_diag_zeta_kept(struct nvc0_context *, const char *path,
                          const struct nv50_surface *);
+void nvc0_diag_scissor(const char *path, const struct nv50_surface *,
+                       unsigned x, unsigned y, unsigned w, unsigned h,
+                       unsigned fb_w, unsigned fb_h);
+void nvc0_diag_scissor_fb(struct nvc0_context *, const char *path,
+                          unsigned x, unsigned y, unsigned w, unsigned h);
 
 /* nvc0_surface.c */
 extern void nvc0_clear(struct pipe_context *, unsigned buffers,

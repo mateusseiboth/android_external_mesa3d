@@ -4,6 +4,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <xf86drm.h>
 
 #include "drm-uapi/nouveau_drm.h"
@@ -15,12 +16,18 @@
 #include "nv_push.h"
 
 #include "util/bitscan.h"
+#include "util/detect_os.h"
 #include "util/list.h"
 #include "util/os_mman.h"
 #include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "util/log.h"
 #include "util/u_memory.h"
+
+#if DETECT_OS_ANDROID
+#include <android/log.h>
+#include <unistd.h>
+#endif
 
 static FILE *nouveau_out = NULL;
 static uint32_t nouveau_debug = 0;
@@ -1080,6 +1087,9 @@ struct nouveau_pushbuf_priv {
    uint32_t *bgn;
    int bo_next;
    int bo_nr;
+#if DETECT_OS_ANDROID
+   struct nouveau_kick_ring *ring;
+#endif
    struct nouveau_bo *bos[];
 };
 
@@ -1088,6 +1098,234 @@ nouveau_pushbuf(struct nouveau_pushbuf *push)
 {
    return (struct nouveau_pushbuf_priv *)push;
 }
+
+#if DETECT_OS_ANDROID
+
+/* #340 diagnostics. A GR hang kills the channel, the next kick gets -ENODEV
+ * and pushbuf_lost ends the process, and nothing says which draw stalled.
+ * nouveau_out is stderr and goes nowhere on Android, so keep the commands of
+ * the last kicks of each pushbuf (the tail of each, the fence is at the end)
+ * and write them decoded to logcat when the channel is lost. A kick costs one
+ * memcpy of at most NOUVEAU_KICK_CAP bytes, the decoding runs only on loss.
+ */
+#define NOUVEAU_HANG_TAG "nouveau-hang"
+#define NOUVEAU_KICK_RING 3
+#define NOUVEAU_KICK_CAP (16 * 1024)
+#define NOUVEAU_KICK_PAD 256
+#define NOUVEAU_KICK_LOG_MAX (96 * 1024)
+
+struct nouveau_kick {
+   uint32_t *dwords;
+   unsigned nr_dwords;
+   unsigned nr_push;
+   unsigned nr_copied;
+   unsigned nr_buffer;
+   unsigned nr_reloc;
+   uint64_t seq;
+   int ret;
+};
+
+struct nouveau_kick_ring {
+   struct nouveau_kick kick[NOUVEAU_KICK_RING];
+   uint64_t seq;
+};
+
+static uint32_t *
+kick_push_map(const struct nouveau_pushbuf_krec *krec,
+              const struct drm_nouveau_gem_pushbuf_push *kpsh)
+{
+   const struct drm_nouveau_gem_pushbuf_bo *kref;
+   const struct nouveau_bo *bo;
+
+   if (kpsh->bo_index >= (uint32_t)krec->nr_buffer)
+      return NULL;
+   kref = krec->buffer + kpsh->bo_index;
+   bo = (void *)(uintptr_t)kref->user_priv;
+   if (!bo || !bo->map)
+      return NULL;
+   return (uint32_t *)((char *)bo->map + kpsh->offset);
+}
+
+static struct nouveau_kick *
+kick_ring_record(struct nouveau_pushbuf_priv *nvpb,
+                 const struct nouveau_pushbuf_krec *krec)
+{
+   struct nouveau_kick_ring *ring = nvpb->ring;
+   struct nouveau_kick *kick;
+   unsigned first = krec->nr_push;
+   unsigned bytes = 0;
+   int i;
+
+   if (!ring) {
+      ring = calloc(1, sizeof(*ring));
+      if (!ring)
+         return NULL;
+      nvpb->ring = ring;
+   }
+
+   kick = &ring->kick[ring->seq % NOUVEAU_KICK_RING];
+   if (!kick->dwords) {
+      kick->dwords = calloc(1, NOUVEAU_KICK_CAP + NOUVEAU_KICK_PAD);
+      if (!kick->dwords)
+         return NULL;
+   }
+   kick->seq = ++ring->seq;
+   kick->ret = 0;
+   kick->nr_dwords = 0;
+   kick->nr_copied = 0;
+   kick->nr_push = krec->nr_push;
+   kick->nr_buffer = krec->nr_buffer;
+   kick->nr_reloc = krec->nr_reloc;
+
+   /* Whole pushes only, from the end: a method cut in half would make the
+    * decoder read past the copy. */
+   for (i = krec->nr_push; i-- > 0;) {
+      unsigned len = krec->push[i].length & 0x7fffff;
+      if (bytes + len > NOUVEAU_KICK_CAP)
+         break;
+      bytes += len;
+      first = i;
+   }
+
+   for (i = first; i < krec->nr_push; i++) {
+      const uint32_t *src = kick_push_map(krec, &krec->push[i]);
+      unsigned len = krec->push[i].length & 0x7fffff;
+
+      if (!src)
+         continue;
+      memcpy(kick->dwords + kick->nr_dwords, src, len & ~3u);
+      kick->nr_dwords += len / 4;
+      kick->nr_copied++;
+   }
+   return kick;
+}
+
+static void
+kick_log_text(char *text, size_t len)
+{
+   unsigned lines = 0;
+   char *end;
+
+   if (len > NOUVEAU_KICK_LOG_MAX) {
+      text += len - NOUVEAU_KICK_LOG_MAX;
+      end = strchr(text, '\n');
+      text = end ? end + 1 : text;
+      __android_log_print(ANDROID_LOG_ERROR, NOUVEAU_HANG_TAG,
+                          "(head of this kick cut, %zu bytes of text kept)",
+                          (size_t)NOUVEAU_KICK_LOG_MAX);
+   }
+
+   while (*text) {
+      end = strchr(text, '\n');
+      if (end)
+         *end = '\0';
+      if (*text)
+         __android_log_write(ANDROID_LOG_ERROR, NOUVEAU_HANG_TAG, text);
+      /* logd drops what arrives faster than it can take. */
+      if (!(++lines % 64))
+         usleep(2000);
+      if (!end)
+         break;
+      text = end + 1;
+   }
+}
+
+static void
+kick_decode(const struct nouveau_device *dev, const struct nouveau_kick *kick)
+{
+   size_t len = 0;
+   char *text = NULL;
+   FILE *fp = open_memstream(&text, &len);
+
+   if (!fp)
+      return;
+
+   if (dev->info.cls_eng3d) {
+      struct nv_push push = {
+         .start = kick->dwords,
+         .end = kick->dwords + kick->nr_dwords
+      };
+      vk_push_print(fp, &push, &dev->info);
+   } else {
+      for (unsigned i = 0; i < kick->nr_dwords; i++)
+         fprintf(fp, "\t0x%08x\n", kick->dwords[i]);
+   }
+   fclose(fp);
+
+   if (text)
+      kick_log_text(text, len);
+   free(text);
+}
+
+static void
+kick_ring_dump(struct nouveau_pushbuf_priv *nvpb, int chid)
+{
+   struct nouveau_device *dev = nvpb->base.client->device;
+   const struct nouveau_kick_ring *ring = nvpb->ring;
+
+   if (!ring)
+      return;
+
+   __android_log_print(ANDROID_LOG_ERROR, NOUVEAU_HANG_TAG,
+                       "ch%d: last %d kicks follow, oldest first, %d of them "
+                       "were sent so far", chid,
+                       (int)(ring->seq < NOUVEAU_KICK_RING ? ring->seq : NOUVEAU_KICK_RING),
+                       (int)ring->seq);
+
+   for (uint64_t seq = ring->seq > NOUVEAU_KICK_RING ?
+                       ring->seq - NOUVEAU_KICK_RING + 1 : 1;
+        seq <= ring->seq; seq++) {
+      const struct nouveau_kick *kick = &ring->kick[(seq - 1) % NOUVEAU_KICK_RING];
+
+      if (!kick->dwords || kick->seq != seq)
+         continue;
+      __android_log_print(ANDROID_LOG_ERROR, NOUVEAU_HANG_TAG,
+                          "ch%d: kick #%" PRIu64 " ret %d, %u pushes (%u "
+                          "copied, %u dwords of the tail), %u bufs, %u relocs",
+                          chid, seq, kick->ret, kick->nr_push,
+                          kick->nr_copied, kick->nr_dwords, kick->nr_buffer,
+                          kick->nr_reloc);
+      kick_decode(dev, kick);
+   }
+   __android_log_print(ANDROID_LOG_ERROR, NOUVEAU_HANG_TAG,
+                       "ch%d: end of the last kicks", chid);
+}
+
+static void
+kick_ring_free(struct nouveau_pushbuf_priv *nvpb)
+{
+   if (!nvpb->ring)
+      return;
+   for (unsigned i = 0; i < NOUVEAU_KICK_RING; i++)
+      free(nvpb->ring->kick[i].dwords);
+   free(nvpb->ring);
+   nvpb->ring = NULL;
+}
+
+#else
+
+struct nouveau_kick {
+   int ret;
+};
+
+static inline struct nouveau_kick *
+kick_ring_record(struct nouveau_pushbuf_priv *nvpb,
+                 const struct nouveau_pushbuf_krec *krec)
+{
+   return NULL;
+}
+
+static inline void
+kick_ring_dump(struct nouveau_pushbuf_priv *nvpb, int chid)
+{
+}
+
+static inline void
+kick_ring_free(struct nouveau_pushbuf_priv *nvpb)
+{
+}
+
+#endif
 
 static void
 pushbuf_dump(struct nouveau_device *dev,
@@ -1167,6 +1405,15 @@ pushbuf_lost(struct nouveau_pushbuf *push)
       return;
    push->lost = true;
 
+#if DETECT_OS_ANDROID
+   /* Straight to logcat: the message below depends on the MESA_LOG setting of
+    * the process, this one does not. */
+   __android_log_print(ANDROID_LOG_ERROR, NOUVEAU_HANG_TAG,
+                       "ch%d: the kernel killed the GPU channel, robust "
+                       "context %d", push->channel->handle, push->allow_lost);
+#endif
+   kick_ring_dump(nouveau_pushbuf(push), push->channel->handle);
+
    if (push->allow_lost) {
       mesa_loge("nouveau: the kernel killed the GPU channel, the context is lost");
       return;
@@ -1189,6 +1436,7 @@ pushbuf_submit(struct nouveau_pushbuf *push, struct nouveau_object *chan)
    struct drm_nouveau_gem_pushbuf req;
    int channel = chan->handle;
    struct nouveau_bo *bo;
+   struct nouveau_kick *kick;
    int krec_id = 0;
    int ret = 0, i;
 
@@ -1218,7 +1466,10 @@ pushbuf_submit(struct nouveau_pushbuf *push, struct nouveau_object *chan)
       if (dbg_on(0))
          pushbuf_dump(dev, krec, krec_id++, channel);
 
+      kick = kick_ring_record(nvpb, krec);
       ret = drmCommandWriteRead(drm->fd, DRM_NOUVEAU_GEM_PUSHBUF, &req, sizeof(req));
+      if (kick)
+         kick->ret = ret;
       nvpb->suffix0 = req.suffix0;
       nvpb->suffix1 = req.suffix1;
 
@@ -1672,6 +1923,7 @@ nouveau_pushbuf_del(struct nouveau_pushbuf **ppush)
       while (nvpb->bo_nr--)
          nouveau_bo_ref(NULL, &nvpb->bos[nvpb->bo_nr]);
       nouveau_bo_ref(NULL, &nvpb->bo);
+      kick_ring_free(nvpb);
       free(nvpb);
    }
    *ppush = NULL;

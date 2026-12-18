@@ -308,6 +308,62 @@ nvc0_diag_zeta_free(struct nvc0_screen *screen, const struct nouveau_bo *bo)
              cur ? !!(cur->dirty_3d & NVC0_NEW_3D_FRAMEBUFFER) : -1);
 }
 
+/* #340 diagnostics. SF drew past the bottom of a linear render target
+ * (RT_HEIGHT_OVERRUN) 4 s before its channel hung. SCREEN_SCISSOR comes from
+ * the framebuffer size, or from a clear rectangle, and the engine does not
+ * clip it to the bound render target: log a scissor that is larger than the
+ * surface it draws to. Once per surface and scissor, and rate limited.
+ */
+void
+nvc0_diag_scissor(const char *path, const struct nv50_surface *sf,
+                  unsigned x, unsigned y, unsigned w, unsigned h,
+                  unsigned fb_w, unsigned fb_h)
+{
+   static int count;
+   static uint64_t seen[16];
+   static unsigned next;
+   const struct nv04_resource *res = nv04_resource(sf->base.texture);
+   const bool linear = !nouveau_bo_memtype(res->bo);
+   const uint64_t address = res->address + sf->offset;
+   const uint64_t key = address ^ ((uint64_t)(x + w) << 40) ^
+                        ((uint64_t)(y + h) << 52) ^ sf->width ^
+                        ((uint64_t)sf->height << 20);
+   int n;
+
+   if (x + w <= sf->width && y + h <= sf->height)
+      return;
+   for (unsigned i = 0; i < ARRAY_SIZE(seen); i++) {
+      if (seen[i] == key)
+         return;
+   }
+   seen[next++ % ARRAY_SIZE(seen)] = key;
+   if (!nvc0_diag_ratelimit(&count, &n))
+      return;
+
+   mesa_loge("nvc0 scissor 340: #%d %s: %s scissor %u,%u %ux%u exceeds %s "
+             "target %s %ux%u pitch %u at 0x%" PRIx64 " bo %u size %" PRIu64
+             ", fb %ux%u",
+             n, util_get_process_name(), path, x, y, w, h,
+             linear ? "linear" : "tiled",
+             util_format_short_name(sf->base.format), sf->width, sf->height,
+             nv50_miptree(sf->base.texture)->level[0].pitch, address,
+             res->bo->handle, res->bo->size, fb_w, fb_h);
+}
+
+/* The same check for every colour target bound to the framebuffer. */
+void
+nvc0_diag_scissor_fb(struct nvc0_context *nvc0, const char *path,
+                     unsigned x, unsigned y, unsigned w, unsigned h)
+{
+   const struct pipe_framebuffer_state *fb = &nvc0->framebuffer;
+
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      if (fb->cbufs[i].texture && nvc0->fb_cbufs[i])
+         nvc0_diag_scissor(path, nv50_surface(nvc0->fb_cbufs[i]),
+                           x, y, w, h, fb->width, fb->height);
+   }
+}
+
 static void
 nvc0_validate_fb(struct nvc0_context *nvc0)
 {
@@ -324,6 +380,8 @@ nvc0_validate_fb(struct nvc0_context *nvc0)
    BEGIN_NVC0(push, NVC0_3D(SCREEN_SCISSOR_HORIZ), 2);
    PUSH_DATA (push, fb->width << 16);
    PUSH_DATA (push, fb->height << 16);
+
+   nvc0_diag_scissor_fb(nvc0, "validate_fb", 0, 0, fb->width, fb->height);
 
    for (i = 0; i < fb->nr_cbufs; ++i) {
       struct nv50_surface *sf;
