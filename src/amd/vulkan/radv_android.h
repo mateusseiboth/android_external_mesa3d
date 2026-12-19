@@ -35,10 +35,17 @@
 
 struct radv_device;
 struct radv_device_memory;
+struct radv_image;
 
 VkResult radv_image_from_gralloc(VkDevice device_h, const VkImageCreateInfo *base_info,
                                  const VkNativeBufferANDROID *gralloc_info, const VkAllocationCallbacks *alloc,
                                  VkImage *out_image_h);
+
+VkResult radv_image_create_for_gralloc_bind(VkDevice device_h, const VkImageCreateInfo *base_info,
+                                            const VkAllocationCallbacks *alloc, VkImage *out_image_h);
+
+VkResult radv_image_bind_gralloc(struct radv_device *device, struct radv_image *image,
+                                 const VkNativeBufferANDROID *gralloc_info);
 
 unsigned radv_ahb_format_for_vk_format(VkFormat vk_format);
 

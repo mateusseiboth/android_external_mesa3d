@@ -1776,6 +1776,12 @@ radv_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo, const V
 
    if (gralloc_info)
       return radv_image_from_gralloc(_device, pCreateInfo, gralloc_info, pAllocator, pImage);
+
+   /* The gralloc buffer of this image comes later, in vkBindImageMemory2. */
+   const VkImageSwapchainCreateInfoKHR *swapchain_info =
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR);
+   if (swapchain_info && swapchain_info->swapchain != VK_NULL_HANDLE)
+      return radv_image_create_for_gralloc_bind(_device, pCreateInfo, pAllocator, pImage);
 #endif
 
    VK_FROM_HANDLE(radv_device, device, _device);
@@ -1856,6 +1862,30 @@ radv_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount, const VkBindImag
          offset = 0;
       }
 #endif
+
+#if DETECT_OS_ANDROID
+      /* Swapchain images with deferred memory allocation, and images bound to a swapchain image,
+       * are bound by the loader with no memory and the gralloc buffer to use.
+       */
+      if (!mem) {
+         const VkNativeBufferANDROID *gralloc_info =
+            vk_find_struct_const(pBindInfos[i].pNext, NATIVE_BUFFER_ANDROID);
+         if (gralloc_info) {
+            VkResult result = radv_image_bind_gralloc(device, image, gralloc_info);
+            if (status)
+               *status->pResult = result;
+            if (result != VK_SUCCESS)
+               return result;
+            continue;
+         }
+      }
+#endif
+
+      if (!mem) {
+         if (status)
+            *status->pResult = VK_ERROR_UNKNOWN;
+         return vk_errorf(device, VK_ERROR_UNKNOWN, "No memory to bind the image to.\n");
+      }
 
       const VkBindImagePlaneMemoryInfo *plane_info = NULL;
       uint32_t bind_idx = 0;

@@ -25,17 +25,11 @@
 
 #if DETECT_OS_ANDROID
 
-VkResult
-radv_image_from_gralloc(VkDevice device_h, const VkImageCreateInfo *base_info,
-                        const VkNativeBufferANDROID *gralloc_info, const VkAllocationCallbacks *alloc,
-                        VkImage *out_image_h)
-
+static VkResult
+radv_import_gralloc_memory(struct radv_device *device, const VkNativeBufferANDROID *gralloc_info,
+                           const VkAllocationCallbacks *alloc, VkDeviceMemory *out_memory_h)
 {
-   VK_FROM_HANDLE(radv_device, device, device_h);
    const struct radv_physical_device *pdev = radv_device_physical(device);
-   VkImage image_h = VK_NULL_HANDLE;
-   struct radv_image *image = NULL;
-   VkResult result;
 
    if (gralloc_info->handle->numFds < 1) {
       return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
@@ -49,8 +43,6 @@ radv_image_from_gralloc(VkDevice device_h, const VkImageCreateInfo *base_info,
     * handle.
     */
    int dma_buf = gralloc_info->handle->data[0];
-
-   VkDeviceMemory memory_h;
 
    const VkImportMemoryFdInfoKHR import_info = {
       .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
@@ -73,15 +65,30 @@ radv_image_from_gralloc(VkDevice device_h, const VkImageCreateInfo *base_info,
    if (memory_type_index == -1)
       memory_type_index = 0;
 
-   result = radv_AllocateMemory(device_h,
-                                &(VkMemoryAllocateInfo){
-                                   .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                                   .pNext = &import_info,
-                                   /* Max buffer size, unused for imports */
-                                   .allocationSize = 0x7FFFFFFF,
-                                   .memoryTypeIndex = memory_type_index,
-                                },
-                                alloc, &memory_h);
+   return radv_AllocateMemory(radv_device_to_handle(device),
+                              &(VkMemoryAllocateInfo){
+                                 .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                 .pNext = &import_info,
+                                 /* Max buffer size, unused for imports */
+                                 .allocationSize = 0x7FFFFFFF,
+                                 .memoryTypeIndex = memory_type_index,
+                              },
+                              alloc, out_memory_h);
+}
+
+VkResult
+radv_image_from_gralloc(VkDevice device_h, const VkImageCreateInfo *base_info,
+                        const VkNativeBufferANDROID *gralloc_info, const VkAllocationCallbacks *alloc,
+                        VkImage *out_image_h)
+
+{
+   VK_FROM_HANDLE(radv_device, device, device_h);
+   VkImage image_h = VK_NULL_HANDLE;
+   struct radv_image *image = NULL;
+   VkDeviceMemory memory_h;
+   VkResult result;
+
+   result = radv_import_gralloc_memory(device, gralloc_info, alloc, &memory_h);
    if (result != VK_SUCCESS)
       return result;
 
@@ -127,6 +134,89 @@ radv_image_from_gralloc(VkDevice device_h, const VkImageCreateInfo *base_info,
 
 fail_create_image:
    radv_FreeMemory(device_h, memory_h, alloc);
+   return result;
+}
+
+/* Images that get their gralloc buffer only when they are bound: the images of a swapchain
+ * created with VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT, and images an application
+ * creates with VkImageSwapchainCreateInfoKHR. The loader binds them with memory = VK_NULL_HANDLE
+ * and a VkNativeBufferANDROID in the pNext of VkBindImageMemoryInfo. Create them like
+ * radv_image_from_gralloc does, so that the layout computed again at bind time from the buffer
+ * metadata uses the same surface flags.
+ */
+VkResult
+radv_image_create_for_gralloc_bind(VkDevice device_h, const VkImageCreateInfo *base_info,
+                                   const VkAllocationCallbacks *alloc, VkImage *out_image_h)
+{
+   VkImageCreateInfo updated_base_info = *base_info;
+
+   VkExternalMemoryImageCreateInfo external_memory_info = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      .pNext = updated_base_info.pNext,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+
+   updated_base_info.pNext = &external_memory_info;
+
+   return radv_image_create(device_h,
+                            &(struct radv_image_create_info){
+                               .vk_info = &updated_base_info,
+                               .no_metadata_planes = true,
+                            },
+                            alloc, out_image_h, false);
+}
+
+/* Bind the gralloc buffer of a VkNativeBufferANDROID to an image (VK_ANDROID_native_buffer
+ * spec version 8). The imported memory is owned by the image and freed with it.
+ */
+VkResult
+radv_image_bind_gralloc(struct radv_device *device, struct radv_image *image,
+                        const VkNativeBufferANDROID *gralloc_info)
+{
+   VkDevice device_h = radv_device_to_handle(device);
+   VkDeviceMemory memory_h;
+   VkResult result;
+
+   if (image->plane_count != 1 || image->disjoint)
+      return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "VkNativeBufferANDROID can only be bound to a single plane image");
+
+   if (image->owned_memory != VK_NULL_HANDLE)
+      return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE, "image is already bound to a gralloc buffer");
+
+   result = radv_import_gralloc_memory(device, gralloc_info, NULL, &memory_h);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct radeon_bo_metadata md;
+   device->ws->buffer_get_metadata(device->ws, radv_device_memory_from_handle(memory_h)->bo, &md);
+
+   result = radv_image_create_layout(device,
+                                     (struct radv_image_create_info){
+                                        .no_metadata_planes = true,
+                                        .bo_metadata = &md,
+                                     },
+                                     NULL, NULL, image);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   radv_image_override_offset_stride(device, image, 0, gralloc_info->stride);
+
+   const VkBindImageMemoryInfo bind_info = {
+      .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+      .image = radv_image_to_handle(image),
+      .memory = memory_h,
+      .memoryOffset = 0,
+   };
+   result = radv_BindImageMemory2(device_h, 1, &bind_info);
+   if (result != VK_SUCCESS)
+      goto fail;
+
+   image->owned_memory = memory_h;
+   return VK_SUCCESS;
+
+fail:
+   radv_FreeMemory(device_h, memory_h, NULL);
    return result;
 }
 
