@@ -1430,6 +1430,8 @@ RADV driver environment variables
      dump IBs (command streams)
    ``dump_trap_handler``
       dump the trap handler shader
+   ``emulateetc2``
+      decode ETC2 textures in shaders even on GPUs that support them natively
    ``epilogs``
       dump fragment shader epilogs
    ``extra_md``

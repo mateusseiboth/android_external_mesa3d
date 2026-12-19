@@ -2464,6 +2464,10 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    pdev->emulate_astc = instance->drirc.features.vk_require_astc;
 #endif
 
+   /* Decode ETC2 in shaders even on chips that sample it natively. */
+   if (instance->debug_flags & RADV_DEBUG_EMULATE_ETC2)
+      pdev->emulate_etc2 = true;
+
    const char *name = ac_get_family_name(pdev->info.family);
    snprintf(pdev->name, sizeof(pdev->name), "AMD RADV %s%s", name, radv_get_compiler_string(pdev));
    snprintf(pdev->marketing_name, sizeof(pdev->name), "%s (RADV %s%s)", pdev->info.marketing_name, name,
