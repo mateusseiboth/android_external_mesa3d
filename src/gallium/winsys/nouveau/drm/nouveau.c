@@ -1410,7 +1410,7 @@ pushbuf_lost(struct nouveau_pushbuf *push)
     * the process, this one does not. */
    __android_log_print(ANDROID_LOG_ERROR, NOUVEAU_HANG_TAG,
                        "ch%d: the kernel killed the GPU channel, robust "
-                       "context %d", push->channel->handle, push->allow_lost);
+                       "context %d", (int)push->channel->handle, push->allow_lost);
 #endif
    kick_ring_dump(nouveau_pushbuf(push), push->channel->handle);
 
