@@ -4,22 +4,17 @@
  */
 #include "nvk_device_memory.h"
 
+#include "nvk_android.h"
 #include "nvk_device.h"
 #include "nvk_entrypoints.h"
 #include "nvk_image.h"
 #include "nvk_physical_device.h"
 #include "nvkmd/nvkmd.h"
 
-#include "util/detect_os.h"
 #include "util/u_atomic.h"
-#include "vk_android.h"
 
 #include <inttypes.h>
 #include <sys/mman.h>
-
-#if DETECT_OS_ANDROID && ANDROID_API_LEVEL >= 26
-#include <vndk/hardware_buffer.h>
-#endif
 
 /* Supports opaque fd only */
 const VkExternalMemoryProperties nvk_opaque_fd_mem_props = {
@@ -148,13 +143,6 @@ nvk_AllocateMemory(VkDevice device,
    if (!mem)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   if (pAllocateInfo->allocationSize == 0 && !mem->vk.ahardware_buffer) {
-      vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
-      /* Apparently, this is allowed */
-      *pMem = VK_NULL_HANDLE;
-      return VK_SUCCESS;
-   }
-
    const VkImportMemoryFdInfoKHR *fd_info =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
    const VkExportMemoryAllocateInfo *export_info =
@@ -182,6 +170,17 @@ nvk_AllocateMemory(VkDevice device,
    uint8_t pte_kind = 0, tile_mode = 0;
    if (dedicated_info != NULL && dedicated_info->image != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(nvk_image, image, dedicated_info->image);
+
+      /* An AHardwareBuffer image is laid out from the buffer this memory is
+       * imported from or exported to, known only now.
+       */
+      if (mem->vk.ahardware_buffer != NULL &&
+          nvk_image_is_ahb_deferred(image)) {
+         result = nvk_android_ahb_image_init(dev, image,
+                                             mem->vk.ahardware_buffer);
+         if (result != VK_SUCCESS)
+            goto fail_alloc;
+      }
 
       mem->dedicated_image = image;
 
@@ -221,8 +220,9 @@ nvk_AllocateMemory(VkDevice device,
    const uint64_t aligned_size =
       align64(pAllocateInfo->allocationSize, alignment);
 
-   const bool is_import = fd_info && fd_info->handleType;
-   if (is_import) {
+   const bool is_fd_import = fd_info && fd_info->handleType;
+   const bool is_import = is_fd_import || mem->vk.ahardware_buffer != NULL;
+   if (is_fd_import) {
       assert(fd_info->handleType ==
                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
              fd_info->handleType ==
@@ -237,6 +237,13 @@ nvk_AllocateMemory(VkDevice device,
        * in from some other device.
        */
       assert(!(flags & ~mem->mem->flags & ~NVKMD_MEM_PLACEMENT_FLAGS));
+   } else if (mem->vk.ahardware_buffer != NULL) {
+      /* Imported from an AHardwareBuffer, or exported to the one the
+       * runtime allocated for this memory.
+       */
+      result = nvk_android_import_ahb_memory(dev, mem);
+      if (result != VK_SUCCESS)
+         goto fail_alloc;
    } else if (pte_kind != 0 || tile_mode != 0) {
       result = nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &dev->vk.base,
                                          aligned_size, alignment,
@@ -244,19 +251,6 @@ nvk_AllocateMemory(VkDevice device,
                                          &mem->mem);
       if (result != VK_SUCCESS)
          goto fail_alloc;
-   } else if (mem->vk.ahardware_buffer) {
-#if DETECT_OS_ANDROID && ANDROID_API_LEVEL >= 26
-      const native_handle_t *handle =
-         AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
-      assert(handle->numFds > 0);
-      result = nvkmd_dev_import_dma_buf(dev->nvkmd, &dev->vk.base,
-                                handle->data[0], &mem->mem);
-      if (result != VK_SUCCESS)
-         goto fail_alloc;
-#else
-      result = VK_ERROR_FEATURE_NOT_PRESENT;
-      goto fail_alloc;
-#endif
    } else {
       result = nvkmd_dev_alloc_mem(dev->nvkmd, &dev->vk.base,
                                    aligned_size, alignment, flags,

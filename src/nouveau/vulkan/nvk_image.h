@@ -195,9 +195,25 @@ nvk_image_memory_aspects_to_plane(ASSERTED const struct nvk_image *image,
    }
 }
 
-VkResult nvk_image_init(struct nvk_device *dev,
-                        struct nvk_image *image,
-                        const VkImageCreateInfo *pCreateInfo);
+/* An AHardwareBuffer image is laid out from its buffer, which is known only
+ * when its memory is allocated. Until then it has no planes.
+ */
+static inline bool
+nvk_image_is_ahb_deferred(const struct nvk_image *image)
+{
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   return image->vk.android_deferred_create_info != NULL &&
+          image->plane_count == 0;
+#else
+   return false;
+#endif
+}
+
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+VkResult nvk_image_init_ahb_layout(struct nvk_device *dev,
+                                   struct nvk_image *image,
+                                   const VkImageCreateInfo *pCreateInfo);
+#endif
 
 VkResult nvk_queue_image_bind(struct nvk_queue *queue,
                               const VkSparseImageMemoryBindInfo *bind_info);

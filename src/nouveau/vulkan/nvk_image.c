@@ -543,14 +543,26 @@ nvk_GetPhysicalDeviceImageFormatProperties2(
    const VkExternalMemoryProperties *ext_mem_props = NULL;
    if (external_info != NULL && external_info->handleType ==
        VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+      /* AHardwareBuffer images take the modifier of their buffer
+       * (nvk_android_ahb_image_init), so they have the limits of
+       * VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT: single plane color only.
+       */
+      if (ycbcr_info != NULL ||
+          vk_format_is_depth_or_stencil(pImageFormatInfo->format) ||
+          (pImageFormatInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
+                                      VK_IMAGE_CREATE_DISJOINT_BIT)))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
       VkResult result = vk_android_get_ahb_image_properties(
          physicalDevice, pImageFormatInfo, pImageFormatProperties);
       if (result != VK_SUCCESS)
          return result;
 
-      /* Stay aligned with VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT */
       maxMipLevels = 1;
       maxArraySize = 1;
+      sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    } else if (external_info != NULL && external_info->handleType != 0) {
       bool tiling_has_explicit_layout;
       switch (pImageFormatInfo->tiling) {
@@ -838,14 +850,12 @@ nvk_image_can_compress(const struct nvkmd_pdev *nvkmd_pdev,
       return false;
 }
 
-VkResult
-nvk_image_init(struct nvk_device *dev,
-               struct nvk_image *image,
-               const VkImageCreateInfo *pCreateInfo)
+static VkResult
+nvk_image_init_layout(struct nvk_device *dev,
+                      struct nvk_image *image,
+                      const VkImageCreateInfo *pCreateInfo)
 {
    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
-
-   vk_image_init(&dev->vk, &image->vk, pCreateInfo);
 
    nil_image_usage_flags usage = 0;
    if (image->vk.tiling == VK_IMAGE_TILING_LINEAR)
@@ -1076,6 +1086,16 @@ nvk_image_init(struct nvk_device *dev,
    return VK_SUCCESS;
 }
 
+static VkResult
+nvk_image_init(struct nvk_device *dev,
+               struct nvk_image *image,
+               const VkImageCreateInfo *pCreateInfo)
+{
+   vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+
+   return nvk_image_init_layout(dev, image, pCreateInfo);
+}
+
 static void
 nvk_image_plane_size_align_B(struct nvk_device *dev,
                              const struct nvk_image *image,
@@ -1157,8 +1177,56 @@ nvk_image_finish(struct nvk_device *dev, struct nvk_image *image,
    if (image->linear_tiled_shadow_mem != NULL)
       nvkmd_mem_unref(image->linear_tiled_shadow_mem);
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   vk_free2(&dev->vk.alloc, pAllocator,
+            image->vk.android_deferred_create_info);
+#endif
+
    vk_image_finish(&image->vk);
 }
+
+static VkResult
+nvk_image_alloc_linear_tiled_shadow(struct nvk_device *dev,
+                                    struct nvk_image *image)
+{
+   struct nvk_image_plane *shadow = &image->linear_tiled_shadow;
+   if (shadow->nil.size_B == 0)
+      return VK_SUCCESS;
+
+   VkResult result = nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &dev->vk.base,
+                                               shadow->nil.size_B,
+                                               shadow->nil.align_B,
+                                               shadow->nil.pte_kind,
+                                               shadow->nil.tile_mode,
+                                               NVKMD_MEM_LOCAL,
+                                               &image->linear_tiled_shadow_mem);
+   if (result != VK_SUCCESS)
+      return result;
+
+   shadow->addr = image->linear_tiled_shadow_mem->va->addr;
+
+   return VK_SUCCESS;
+}
+
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+VkResult
+nvk_image_init_ahb_layout(struct nvk_device *dev,
+                          struct nvk_image *image,
+                          const VkImageCreateInfo *pCreateInfo)
+{
+   assert(nvk_image_is_ahb_deferred(image));
+
+   VkResult result = nvk_image_init_layout(dev, image, pCreateInfo);
+   if (result == VK_SUCCESS)
+      result = nvk_image_alloc_linear_tiled_shadow(dev, image);
+
+   /* Without planes the image stays deferred, as before this call */
+   if (result != VK_SUCCESS)
+      image->plane_count = 0;
+
+   return result;
+}
+#endif
 
 VKAPI_ATTR VkResult VKAPI_CALL
 nvk_CreateImage(VkDevice _device,
@@ -1182,12 +1250,18 @@ nvk_CreateImage(VkDevice _device,
    if (!image)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+
+   /* An AHardwareBuffer image takes the modifier and pitch of its buffer,
+    * known only when its memory is allocated (nvk_AllocateMemory).
+    */
    if (vk_image_is_android_hardware_buffer(&image->vk)) {
       result = vk_android_init_deferred_image(&dev->vk, &image->vk,
-                                              pCreateInfo, &dev->vk.alloc);
+                                              pCreateInfo, pAllocator);
       if (result != VK_SUCCESS) {
+         vk_image_finish(&image->vk);
          vk_free2(&dev->vk.alloc, pAllocator, image);
-         return result;
+         return vk_error(dev, result);
       }
 
       *pImage = nvk_image_to_handle(image);
@@ -1195,7 +1269,7 @@ nvk_CreateImage(VkDevice _device,
       return VK_SUCCESS;
    }
 
-   result = nvk_image_init(dev, image, pCreateInfo);
+   result = nvk_image_init_layout(dev, image, pCreateInfo);
    if (result != VK_SUCCESS) {
       vk_free2(&dev->vk.alloc, pAllocator, image);
       return result;
@@ -1216,18 +1290,9 @@ nvk_CreateImage(VkDevice _device,
       }
    }
 
-   if (image->linear_tiled_shadow.nil.size_B > 0) {
-      struct nvk_image_plane *shadow = &image->linear_tiled_shadow;
-      result = nvkmd_dev_alloc_tiled_mem(dev->nvkmd, &dev->vk.base,
-                                         shadow->nil.size_B, shadow->nil.align_B,
-                                         shadow->nil.pte_kind, shadow->nil.tile_mode,
-                                         NVKMD_MEM_LOCAL,
-                                         &image->linear_tiled_shadow_mem);
-      if (result != VK_SUCCESS)
-         goto fail;
-
-      shadow->addr = image->linear_tiled_shadow_mem->va->addr;
-   }
+   result = nvk_image_alloc_linear_tiled_shadow(dev, image);
+   if (result != VK_SUCCESS)
+      goto fail;
 
    /* This section is removed by the optimizer for non-ANDROID builds */
    if (vk_image_is_android_native_buffer(&image->vk)) {
@@ -1670,22 +1735,20 @@ nvk_bind_image_memory(struct nvk_device *dev,
 
    assert(mem != NULL);
 
-#if DETECT_OS_ANDROID && ANDROID_API_LEVEL >= 26
-   /* Catch AHB images that need their deferred layout compiled before plane binding */
-   if (vk_image_is_android_hardware_buffer(&image->vk) &&
-       image->vk.android_deferred_create_info) {
+   /* AHardwareBuffer images are laid out when their dedicated memory is
+    * allocated. This only catches memory allocated without the image.
+    */
+   if (nvk_image_is_ahb_deferred(image)) {
+      if (mem->vk.ahardware_buffer == NULL) {
+         return vk_errorf(dev, VK_ERROR_UNKNOWN,
+                          "AHardwareBuffer image bound to other memory");
+      }
 
-      assert(mem->vk.ahardware_buffer != NULL);
-
-      result = nvk_android_ahb_image_init(dev, image, mem->vk.ahardware_buffer);
+      result = nvk_android_ahb_image_init(dev, image,
+                                          mem->vk.ahardware_buffer);
       if (result != VK_SUCCESS)
          return result;
-
-      /* Free the deferred info to prevent re-initialization */
-      vk_free2(&dev->vk.alloc, NULL, image->vk.android_deferred_create_info);
-      image->vk.android_deferred_create_info = NULL;
    }
-#endif
 
    if (image->disjoint) {
       const VkBindImagePlaneMemoryInfo *plane_info =
