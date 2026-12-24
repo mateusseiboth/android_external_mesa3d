@@ -421,12 +421,42 @@ anv_image_bind_from_gralloc(struct anv_device *device,
                        "failed to import dma-buf from VkNativeBufferANDROID");
    }
 
-   uint64_t img_size = image->bindings[ANV_IMAGE_MEMORY_BINDING_MAIN].memory_range.size;
-   if (img_size < bo->size) {
+   /* An image created without its buffer (a deferred swapchain image, or one
+    * aliased to a swapchain image) takes the buffer's layout now.
+    */
+   const bool laid_out_here = image->n_planes == 0;
+   if (laid_out_here) {
+      result = anv_image_layout_from_gralloc_bo(device, image, bo);
+      if (result != VK_SUCCESS) {
+         anv_device_release_bo(device, bo);
+         return vk_errorf(device, result,
+                          "failed to lay out the image of a "
+                          "VkNativeBufferANDROID");
+      }
+   }
+
+   VkMemoryRequirements2 mem_reqs = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+   };
+
+   anv_image_get_memory_requirements(device, image, image->vk.aspects,
+                                     &mem_reqs);
+
+   VkDeviceSize aligned_image_size =
+      align64(mem_reqs.memoryRequirements.size,
+              mem_reqs.memoryRequirements.alignment);
+
+   /* The buffer must hold the image. It used to be refused when it was
+    * larger than the image, which a gralloc buffer with a wider pitch than
+    * hasvk's layout always was.
+    */
+   if (bo->size < aligned_image_size) {
       result = vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
                          "dma-buf from VkNativeBufferANDROID is too small for "
                          "VkImage: %"PRIu64"B < %"PRIu64"B",
-                         bo->size, img_size);
+                         bo->size, aligned_image_size);
+      if (laid_out_here)
+         anv_image_reset_layout(image);
       anv_device_release_bo(device, bo);
       return result;
    }
