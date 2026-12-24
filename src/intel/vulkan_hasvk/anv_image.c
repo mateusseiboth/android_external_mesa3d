@@ -1218,6 +1218,21 @@ anv_image_init(struct anv_device *device, struct anv_image *image,
       return VK_SUCCESS;
    }
 
+#if DETECT_OS_ANDROID
+   /* The images of a swapchain created with
+    * VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT, and the images an
+    * application aliases to a swapchain image, get their gralloc buffer only
+    * when the loader binds them (a VkNativeBufferANDROID in
+    * VkBindImageMemoryInfo). They take the layout of that buffer then
+    * (anv_image_layout_from_gralloc_bo), as an image created with the buffer
+    * does. Laid out here they took the tiling hasvk prefers, the bind refused
+    * the buffer, and ANGLE recreated its swapchain forever (#454).
+    */
+   if (vk_find_struct_const(pCreateInfo->pNext,
+                            IMAGE_SWAPCHAIN_CREATE_INFO_KHR) != NULL)
+      return VK_SUCCESS;
+#endif
+
    image->n_planes = anv_get_format_planes(image->vk.format);
    image->from_wsi =
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) != NULL;
@@ -1279,6 +1294,59 @@ anv_image_init(struct anv_device *device, struct anv_image *image,
 fail:
    vk_image_finish(&image->vk);
    return r;
+}
+
+/**
+ * Takes back the layout anv_image_layout_from_gralloc_bo gave an image whose
+ * gralloc buffer was then refused: the image is as anv_image_init left it.
+ */
+void
+anv_image_reset_layout(struct anv_image *image)
+{
+   memset(image->planes, 0, sizeof(image->planes));
+   for (int i = 0; i < ANV_IMAGE_MEMORY_BINDING_END; ++i) {
+      image->bindings[i] = (struct anv_image_binding) {
+         .memory_range = { .binding = i },
+      };
+   }
+   image->n_planes = 0;
+}
+
+/**
+ * Lays out an image created without its gralloc buffer (see anv_image_init)
+ * from the buffer it is bound to, as anv_image_init_from_gralloc does for an
+ * image created with the buffer: the buffer's tiling, the implicit pitch and
+ * no aux surface.
+ */
+VkResult
+anv_image_layout_from_gralloc_bo(struct anv_device *device,
+                                 struct anv_image *image,
+                                 struct anv_bo *bo)
+{
+   assert(image->n_planes == 0);
+
+   if (anv_get_format_planes(image->vk.format) != 1) {
+      return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "VkNativeBufferANDROID needs a single plane image");
+   }
+
+   enum isl_tiling tiling;
+   VkResult result = anv_device_get_bo_tiling(device, bo, &tiling);
+   if (result != VK_SUCCESS)
+      return result;
+
+   image->n_planes = 1;
+   result = add_all_surfaces_implicit_layout(device, image, NULL, 0,
+                                             1u << tiling,
+                                             ISL_SURF_USAGE_DISABLE_AUX_BIT);
+   if (result != VK_SUCCESS) {
+      anv_image_reset_layout(image);
+      return result;
+   }
+
+   check_memory_bindings(device, image);
+
+   return VK_SUCCESS;
 }
 
 void

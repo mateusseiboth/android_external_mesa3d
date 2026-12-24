@@ -3551,6 +3551,12 @@ VkResult anv_image_init(struct anv_device *device, struct anv_image *image,
 
 void anv_image_finish(struct anv_image *image);
 
+VkResult anv_image_layout_from_gralloc_bo(struct anv_device *device,
+                                          struct anv_image *image,
+                                          struct anv_bo *bo);
+
+void anv_image_reset_layout(struct anv_image *image);
+
 void anv_image_get_memory_requirements(struct anv_device *device,
                                        struct anv_image *image,
                                        VkImageAspectFlags aspects,
