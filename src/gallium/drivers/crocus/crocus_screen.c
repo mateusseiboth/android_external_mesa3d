@@ -296,6 +296,15 @@ crocus_init_screen_caps(struct crocus_screen *screen)
 
    caps->quads_follow_provoking_vertex_convention = devinfo->ver <= 5;
 
+   /* From Sandy Bridge on the depth buffer has its own format and pitch, and
+    * a 16-bit color buffer draws with a 24-bit depth and 8-bit stencil
+    * buffer, as i965 offered (RGB565 configs with Z24S8 from gen6). Without
+    * the cap the DRI frontend pairs RGB565 only with Z16 and no stencil, and
+    * a GLES game asking for RGB565 with stencil found no EGLConfig and
+    * closed (Geometry Dash Lite on an Ivy Bridge, #454).
+    */
+   caps->mixed_color_depth_bits = devinfo->ver >= 6;
+
    caps->texture_query_lod =
    caps->query_time_elapsed = devinfo->ver >= 5;
 
