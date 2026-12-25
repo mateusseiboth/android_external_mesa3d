@@ -175,6 +175,9 @@ nv50_init_screen_caps(struct nv50_screen *screen)
    struct nouveau_device *dev = screen->base.device;
 
    /* Non-boolean caps */
+   /* EGL_ANDROID_native_fence_sync, through nouveau_fence_get_fd. */
+   caps->native_fence_fd = true;
+
    caps->max_texture_2d_size = 8192;
    caps->max_texture_3d_levels = 12;
    caps->max_texture_cube_levels = 14;
