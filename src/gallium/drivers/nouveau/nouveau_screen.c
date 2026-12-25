@@ -13,6 +13,7 @@
 
 #include "util/os_mman.h"
 #include "util/os_time.h"
+#include "util/libsync.h"
 
 #include <stdio.h>
 #include <errno.h>
@@ -92,10 +93,48 @@ nouveau_screen_fence_finish(struct pipe_screen *screen,
                             struct pipe_fence_handle *pfence,
                             uint64_t timeout)
 {
+   if (nouveau_fence(pfence)->fd >= 0)
+      return nouveau_fence_finish_fd(nouveau_fence(pfence), timeout);
+
    if (!timeout)
       return nouveau_fence_signalled(nouveau_fence(pfence));
 
    return nouveau_fence_wait(nouveau_fence(pfence), NULL);
+}
+
+static int
+nouveau_screen_fence_get_fd(struct pipe_screen *pscreen,
+                            struct pipe_fence_handle *pfence)
+{
+   return nouveau_fence_get_fd(nouveau_fence(pfence));
+}
+
+static void
+nouveau_context_create_fence_fd(struct pipe_context *pipe,
+                                struct pipe_fence_handle **pfence,
+                                int fd, enum pipe_fd_type type)
+{
+   struct nouveau_fence *fence = NULL;
+
+   assert(type == PIPE_FD_TYPE_NATIVE_SYNC);
+   nouveau_fence_new_fd(nouveau_context(pipe)->screen, fd, &fence);
+   nouveau_fence_ref(NULL, (struct nouveau_fence **)pfence);
+   *pfence = (struct pipe_fence_handle *)fence;
+}
+
+/* Every context of a screen submits on the screen's one channel, in order, so
+ * only a foreign sync file needs a wait. The legacy GEM_PUSHBUF ioctl cannot
+ * make the GPU wait on one, so the CPU does.
+ */
+static void
+nouveau_context_fence_server_sync(struct pipe_context *pipe,
+                                  struct pipe_fence_handle *pfence,
+                                  uint64_t value)
+{
+   struct nouveau_fence *fence = nouveau_fence(pfence);
+
+   if (fence->fd >= 0)
+      sync_wait(fence->fd, -1);
 }
 
 
@@ -423,6 +462,7 @@ nouveau_screen_init(struct nouveau_screen *screen, struct nouveau_device *dev)
 
    pscreen->fence_reference = nouveau_screen_fence_ref;
    pscreen->fence_finish = nouveau_screen_fence_finish;
+   pscreen->fence_get_fd = nouveau_screen_fence_get_fd;
 
    pscreen->query_memory_info = nouveau_query_memory_info;
    pscreen->get_driver_uuid = nouveau_driver_uuid;
@@ -504,6 +544,8 @@ nouveau_context_init(struct nouveau_context *context, struct nouveau_screen *scr
    int ret;
 
    context->pipe.set_debug_callback = nouveau_set_debug_callback;
+   context->pipe.create_fence_fd = nouveau_context_create_fence_fd;
+   context->pipe.fence_server_sync = nouveau_context_fence_server_sync;
    context->screen = screen;
 
    ret = nouveau_client_new(screen->device, &context->client);

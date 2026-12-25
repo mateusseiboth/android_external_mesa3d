@@ -30,6 +30,10 @@ struct nouveau_fence {
    uint32_t sequence;
    uint32_t work_count;
    struct list_head work;
+   /* A sync file imported with pipe_context::create_fence_fd, -1 for the
+    * fences this driver emits. Such a fence is never on the screen's list.
+    */
+   int fd;
 };
 
 struct nouveau_fence_list {
@@ -69,6 +73,10 @@ bool nouveau_fence_signalled(struct nouveau_fence *);
 void nouveau_fence_ref(struct nouveau_fence *, struct nouveau_fence **);
 
 void nouveau_fence_unref_bo(void *data); /* generic unref bo callback */
+
+bool nouveau_fence_new_fd(struct nouveau_screen *, int fd, struct nouveau_fence **);
+int nouveau_fence_get_fd(struct nouveau_fence *);
+bool nouveau_fence_finish_fd(struct nouveau_fence *, uint64_t timeout);
 
 static inline struct nouveau_fence *
 nouveau_fence(struct pipe_fence_handle *fence)
