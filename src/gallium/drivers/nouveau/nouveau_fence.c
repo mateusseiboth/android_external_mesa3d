@@ -24,7 +24,12 @@
 #include "nouveau_context.h"
 #include "nouveau_winsys.h"
 #include "nouveau_fence.h"
+#include "util/libsync.h"
+#include "util/os_file.h"
 #include "util/os_time.h"
+#include "drm-uapi/dma-buf.h"
+#include <xf86drm.h>
+#include <unistd.h>
 
 #if DETECT_OS_POSIX
 #include <sched.h>
@@ -49,9 +54,57 @@ nouveau_fence_new(struct nouveau_context *nv, struct nouveau_fence **fence)
    (*fence)->screen = nv->screen;
    (*fence)->context = nv;
    (*fence)->ref = 1;
+   (*fence)->fd = -1;
    list_inithead(&(*fence)->work);
 
    return true;
+}
+
+/* EGL_ANDROID_native_fence_sync: a fence that stands for a foreign sync file.
+ * It keeps its own copy of the fd, the caller keeps the one it passed.
+ */
+bool
+nouveau_fence_new_fd(struct nouveau_screen *screen, int fd, struct nouveau_fence **fence)
+{
+   *fence = CALLOC_STRUCT(nouveau_fence);
+   if (!*fence)
+      return false;
+
+   (*fence)->fd = os_dupfd_cloexec(fd);
+   if ((*fence)->fd < 0) {
+      FREE(*fence);
+      *fence = NULL;
+      return false;
+   }
+
+   (*fence)->screen = screen;
+   (*fence)->ref = 1;
+   list_inithead(&(*fence)->work);
+
+   return true;
+}
+
+/* The fence's BO is written by the push buffer that emitted the fence, so its
+ * reservation object holds the kernel fence of that submission: export it as
+ * a sync file. The legacy GEM_PUSHBUF ioctl has no out-fence of its own.
+ */
+static int
+nouveau_fence_export_sync_file(struct nouveau_fence *fence)
+{
+   struct dma_buf_export_sync_file args = {
+      .flags = DMA_BUF_SYNC_RW,
+      .fd = -1,
+   };
+   int dmabuf_fd;
+
+   if (nouveau_bo_set_prime(fence->bo, &dmabuf_fd))
+      return -1;
+
+   if (drmIoctl(dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &args))
+      args.fd = -1;
+
+   close(dmabuf_fd);
+   return args.fd;
 }
 
 static void
@@ -124,6 +177,9 @@ nouveau_fence_del(struct nouveau_fence *fence)
       debug_printf("WARNING: deleting fence with work still pending !\n");
       nouveau_fence_trigger_work(fence);
    }
+
+   if (fence->fd >= 0)
+      close(fence->fd);
 
    nouveau_bo_ref(NULL, &fence->bo);
    FREE(fence);
@@ -383,6 +439,40 @@ nouveau_fence_next_if_current(struct nouveau_context *nv, struct nouveau_fence *
    if (nv->fence == fence)
       _nouveau_fence_next(nv);
    simple_mtx_unlock(&fence->screen->fence.lock);
+}
+
+/* A sync file that signals once the fence's work is done. */
+int
+nouveau_fence_get_fd(struct nouveau_fence *fence)
+{
+   struct nouveau_fence_list *fence_list = &fence->screen->fence;
+   bool submitted = true;
+
+   if (fence->fd >= 0)
+      return os_dupfd_cloexec(fence->fd);
+
+   simple_mtx_lock(&fence_list->lock);
+   if (fence->state < NOUVEAU_FENCE_STATE_FLUSHED)
+      submitted = nouveau_fence_kick(fence);
+   simple_mtx_unlock(&fence_list->lock);
+
+   if (!submitted)
+      return -1;
+
+   return nouveau_fence_export_sync_file(fence);
+}
+
+bool
+nouveau_fence_finish_fd(struct nouveau_fence *fence, uint64_t timeout)
+{
+   int timeout_ms;
+
+   if (timeout == OS_TIMEOUT_INFINITE)
+      timeout_ms = -1;
+   else
+      timeout_ms = MIN2(DIV_ROUND_UP(timeout, 1000000), INT32_MAX);
+
+   return sync_wait(fence->fd, timeout_ms) == 0;
 }
 
 bool
