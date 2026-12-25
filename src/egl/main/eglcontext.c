@@ -841,6 +841,63 @@ _eglBindContextToThread(_EGLContext *ctx, _EGLThreadInfo *t)
 }
 
 /**
+ * An ancillary buffer size matches when both sides have the same size or one
+ * side has none, the same rule check_compatible() in the GL core applies when
+ * the driver binds the drawable.
+ */
+static bool
+_eglAncillarySizeMatches(EGLint a, EGLint b)
+{
+   return a == b || a == 0 || b == 0;
+}
+
+/**
+ * EGL 1.5, section 2.2: a context and a surface are compatible when they use
+ * the same type of color buffer with the same channel sizes and the same
+ * ancillary buffers. The configs do not have to be the same EGLConfig.
+ * Applications that pick one config for the context and another one with
+ * the same color buffer for a window or pbuffer surface rely on this.
+ */
+static bool
+_eglConfigsCompatible(const _EGLConfig *ctx_conf, const _EGLConfig *surf_conf)
+{
+   if (ctx_conf == surf_conf)
+      return true;
+
+   return ctx_conf->ColorBufferType == surf_conf->ColorBufferType &&
+          ctx_conf->ComponentType == surf_conf->ComponentType &&
+          ctx_conf->RedSize == surf_conf->RedSize &&
+          ctx_conf->GreenSize == surf_conf->GreenSize &&
+          ctx_conf->BlueSize == surf_conf->BlueSize &&
+          ctx_conf->AlphaSize == surf_conf->AlphaSize &&
+          ctx_conf->LuminanceSize == surf_conf->LuminanceSize &&
+          _eglAncillarySizeMatches(ctx_conf->DepthSize,
+                                   surf_conf->DepthSize) &&
+          _eglAncillarySizeMatches(ctx_conf->StencilSize,
+                                   surf_conf->StencilSize);
+}
+
+static bool
+_eglSurfaceCompatible(const _EGLContext *ctx, const _EGLSurface *surf)
+{
+   if (!surf || _eglConfigsCompatible(ctx->Config, surf->Config))
+      return true;
+
+   _eglLog(_EGL_WARNING,
+           "eglMakeCurrent: context config %d (rgba %d%d%d%d depth %d "
+           "stencil %d) does not match surface config %d (rgba %d%d%d%d "
+           "depth %d stencil %d)",
+           ctx->Config->ConfigID, ctx->Config->RedSize,
+           ctx->Config->GreenSize, ctx->Config->BlueSize,
+           ctx->Config->AlphaSize, ctx->Config->DepthSize,
+           ctx->Config->StencilSize, surf->Config->ConfigID,
+           surf->Config->RedSize, surf->Config->GreenSize,
+           surf->Config->BlueSize, surf->Config->AlphaSize,
+           surf->Config->DepthSize, surf->Config->StencilSize);
+   return false;
+}
+
+/**
  * Return true if the given context and surfaces can be made current.
  */
 static EGLBoolean
@@ -884,11 +941,11 @@ _eglCheckMakeCurrent(_EGLContext *ctx, _EGLSurface *draw, _EGLSurface *read)
          return _eglError(EGL_BAD_ACCESS, "eglMakeCurrent");
    }
 
-   /* If the context has a config then it must match that of the two
-    * surfaces */
+   /* If the context has a config then it must be compatible with the
+    * configs of the two surfaces */
    if (ctx->Config) {
-      if ((draw && draw->Config != ctx->Config) ||
-          (read && read->Config != ctx->Config))
+      if (!_eglSurfaceCompatible(ctx, draw) ||
+          !_eglSurfaceCompatible(ctx, read))
          return _eglError(EGL_BAD_MATCH, "eglMakeCurrent");
    } else {
       /* Otherwise we must be using the EGL_KHR_no_config_context
