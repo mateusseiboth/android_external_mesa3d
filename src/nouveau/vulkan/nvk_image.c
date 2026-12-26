@@ -1269,6 +1269,14 @@ nvk_CreateImage(VkDevice _device,
       return VK_SUCCESS;
    }
 
+   /* A swapchain image the loader creates without its buffer gets the
+    * buffer at bind time (nvk_image_bind_anb), and is laid out from it then.
+    */
+   if (vk_image_is_android_native_buffer_alias(&image->vk)) {
+      *pImage = nvk_image_to_handle(image);
+      return VK_SUCCESS;
+   }
+
    result = nvk_image_init_layout(dev, image, pCreateInfo);
    if (result != VK_SUCCESS) {
       vk_free2(&dev->vk.alloc, pAllocator, image);
@@ -1702,6 +1710,73 @@ nvk_image_zcull_bind(struct nvk_zcull_plane *zcull,
    return VK_SUCCESS;
 }
 
+#if DETECT_OS_ANDROID
+/* ANGLE creates its swapchain with
+ * VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT. The loader then
+ * creates the images with VkImageSwapchainCreateInfoKHR and no buffer, and
+ * binds each one in vkAcquireNextImageKHR with memory = VK_NULL_HANDLE and a
+ * VkNativeBufferANDROID in VkBindImageMemoryInfo. Such an image is laid out
+ * here from its gralloc buffer and bound to it, as one created with its
+ * buffer is at the end of nvk_CreateImage. The image keeps the imported
+ * memory (vk_image::anb_memory) and frees it with itself.
+ */
+static VkResult
+nvk_image_bind_anb(struct nvk_device *dev, struct nvk_image *image,
+                   const VkNativeBufferANDROID *anb_info)
+{
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   if (!vk_image_is_android_native_buffer_alias(&image->vk))
+      return VK_SUCCESS;
+
+   if (image->vk.anb_memory != VK_NULL_HANDLE) {
+      return vk_errorf(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "swapchain image already bound to a gralloc buffer");
+   }
+
+   VkNativeBufferANDROID local_anb_info = *anb_info;
+   local_anb_info.pNext = NULL;
+
+   /* The create info the loader gives an image created with its buffer */
+   const uint32_t queue_family_index = 0;
+   const VkImageCreateInfo create_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .pNext = &local_anb_info,
+      .flags = image->vk.create_flags,
+      .imageType = image->vk.image_type,
+      .format = image->vk.format,
+      .extent = image->vk.extent,
+      .mipLevels = image->vk.mip_levels,
+      .arrayLayers = image->vk.array_layers,
+      .samples = image->vk.samples,
+      .tiling = image->vk.tiling,
+      .usage = image->vk.usage,
+      .sharingMode = image->vk.sharing_mode,
+      .queueFamilyIndexCount = 1,
+      .pQueueFamilyIndices = &queue_family_index,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+
+   image->vk.android_buffer_type = ANDROID_BUFFER_NATIVE;
+
+   VkResult result = nvk_image_init_layout(dev, image, &create_info);
+   if (result == VK_SUCCESS)
+      result = nvk_image_alloc_linear_tiled_shadow(dev, image);
+
+   /* A refused buffer leaves the image as it was created */
+   if (result != VK_SUCCESS) {
+      image->plane_count = 0;
+      image->vk.android_buffer_type = ANDROID_BUFFER_NATIVE_ALIAS;
+      return result;
+   }
+
+   return vk_android_import_anb(&dev->vk, &create_info, &dev->vk.alloc,
+                                &image->vk);
+#else
+   return VK_SUCCESS;
+#endif
+}
+#endif
+
 static VkResult
 nvk_bind_image_memory(struct nvk_device *dev,
                       const VkBindImageMemoryInfo *info)
@@ -1715,9 +1790,11 @@ nvk_bind_image_memory(struct nvk_device *dev,
    const VkNativeBufferANDROID *anb_info =
       vk_find_struct_const(info->pNext, NATIVE_BUFFER_ANDROID);
    if (anb_info != NULL && anb_info->handle != NULL) {
-      /* We do the actual bind the end of CreateImage() */
+      /* An image created with its buffer was bound at the end of
+       * CreateImage(). A swapchain image created without one gets it here.
+       */
       assert(mem == NULL);
-      return VK_SUCCESS;
+      return nvk_image_bind_anb(dev, image, anb_info);
    }
 #endif
 
