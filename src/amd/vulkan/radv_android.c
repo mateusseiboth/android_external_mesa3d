@@ -19,6 +19,7 @@
 
 #include "util/os_file.h"
 
+#include "ac_drm_fourcc.h"
 #include "vk_android.h"
 #include "vk_log.h"
 #include "vk_util.h"
@@ -477,6 +478,79 @@ radv_select_android_external_format(const void *next, VkFormat default_format)
    return default_format;
 }
 
+#if RADV_SUPPORT_ANDROID_HARDWARE_BUFFER
+/* Whether the BO's tiling, as the kernel keeps it, is linear. A BO without metadata reads as
+ * swizzle mode 0, linear, the way radv_patch_surface_from_metadata takes it too.
+ */
+static bool
+radv_is_bo_metadata_linear(const struct radv_physical_device *pdev, const struct radeon_bo_metadata *md)
+{
+   if (pdev->info.gfx_level >= GFX12)
+      return md->u.gfx12.swizzle_mode == 0;
+   if (pdev->info.gfx_level >= GFX9)
+      return md->u.gfx9.swizzle_mode == 0;
+   return md->u.legacy.macrotile != RADEON_LAYOUT_TILED && md->u.legacy.microtile != RADEON_LAYOUT_TILED;
+}
+
+/* The plane layout of a multi-planar (YUV) image imported from an AHardwareBuffer, from gralloc.
+ *
+ * The BO metadata describes at most one texture, the one the allocator made the buffer as. A
+ * gralloc that lays out YUV itself (minigbm on Mesa's GBM: a linear R8 texture 4096 bytes wide
+ * that holds all the planes) leaves metadata whose size is not the image's, and the import was
+ * refused ("smaller dimensions than the internal dimensions", or the GFX10+ width check): every
+ * hardware-decoded video frame an app imported came out empty. The planes, offsets and pitches
+ * are gralloc's, as anv takes them (vk_android_get_ahb_layout). Only for a linear buffer: gralloc
+ * says DRM_FORMAT_MOD_LINEAR, or gives no modifier and the BO is linear. A tiled BO keeps the
+ * metadata path, and so does a single-plane image.
+ */
+static bool
+radv_get_ahb_planar_layout(struct radv_device *device, struct AHardwareBuffer *buffer,
+                           const struct radv_image *image, const struct radeon_bo_metadata *md,
+                           VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_info, VkSubresourceLayout *layouts,
+                           int max_planes)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   if (image->plane_count < 2 || !vk_android_get_ugralloc())
+      return false;
+
+   if (vk_android_get_ahb_layout(buffer, mod_info, layouts, max_planes) != VK_SUCCESS)
+      return false;
+
+   if (mod_info->drmFormatModifierPlaneCount < image->plane_count)
+      return false;
+
+   if (mod_info->drmFormatModifier == DRM_FORMAT_MOD_LINEAR)
+      return true;
+
+   return mod_info->drmFormatModifier == DRM_FORMAT_MOD_INVALID && radv_is_bo_metadata_linear(pdev, md);
+}
+
+/* Lays the image out linear with the planes gralloc gives, as an image created with
+ * VK_EXT_image_drm_format_modifier and DRM_FORMAT_MOD_LINEAR is laid out.
+ */
+static VkResult
+radv_image_create_planar_ahb_layout(struct radv_device *device, struct radv_image *image,
+                                    VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_info)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   mod_info->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+   for (unsigned plane = 0; plane < image->plane_count; ++plane) {
+      struct radeon_surf *surface = &image->planes[plane].surface;
+
+      surface->flags = RADEON_SURF_CLR(surface->flags, MODE);
+      surface->flags |= RADEON_SURF_SET(RADEON_SURF_MODE_LINEAR_ALIGNED, MODE);
+      /* Modifiers exist from GFX9 on; before that the mode alone makes the surface linear. */
+      if (pdev->info.gfx_level >= GFX9)
+         surface->modifier = DRM_FORMAT_MOD_LINEAR;
+   }
+
+   return radv_image_create_layout(device, (struct radv_image_create_info){.no_metadata_planes = true}, mod_info,
+                                   NULL, image);
+}
+#endif /* RADV_SUPPORT_ANDROID_HARDWARE_BUFFER */
+
 VkResult
 radv_import_ahb_memory(struct radv_device *device, struct radv_device_memory *mem, unsigned priority,
                        const VkImportAndroidHardwareBufferInfoANDROID *info)
@@ -503,9 +577,17 @@ radv_import_ahb_memory(struct radv_device *device, struct radv_device_memory *me
       struct radeon_bo_metadata metadata;
       device->ws->buffer_get_metadata(device->ws, mem->bo, &metadata);
 
-      struct radv_image_create_info create_info = {.no_metadata_planes = true, .bo_metadata = &metadata};
+      VkImageDrmFormatModifierExplicitCreateInfoEXT mod_info;
+      VkSubresourceLayout layouts[3];
 
-      result = radv_image_create_layout(device, create_info, NULL, NULL, mem->image);
+      if (radv_get_ahb_planar_layout(device, info->buffer, mem->image, &metadata, &mod_info, layouts,
+                                     ARRAY_SIZE(layouts))) {
+         result = radv_image_create_planar_ahb_layout(device, mem->image, &mod_info);
+      } else {
+         struct radv_image_create_info create_info = {.no_metadata_planes = true, .bo_metadata = &metadata};
+
+         result = radv_image_create_layout(device, create_info, NULL, NULL, mem->image);
+      }
       if (result != VK_SUCCESS) {
          radv_bo_destroy(device, NULL, mem->bo);
          mem->bo = NULL;
