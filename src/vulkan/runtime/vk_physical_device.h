@@ -150,6 +150,21 @@ vk_physical_device_check_device_features(struct vk_physical_device *physical_dev
 struct spirv_capabilities
 vk_physical_device_get_spirv_capabilities(const struct vk_physical_device *pdev);
 
+/** Applies the identity override of this process to queried properties
+ *
+ * LineageOS for PCs (#636): an app can be shown a phone GPU. The vendor and
+ * device IDs, device name, driver version, driver ID, driver name and driver
+ * info come from the MESA_VK_*_OVERRIDE options (environment first, set per
+ * app process by the framework). ANGLE and Android's UI renderer keep the
+ * real values, so their driver workarounds stay right.
+ *
+ * :param pdev:                 |in|  The physical device queried
+ * :param props:                |out| The properties returned to the app
+ */
+void
+vk_physical_device_override_identity(const struct vk_physical_device *pdev,
+                                     VkPhysicalDeviceProperties2 *props);
+
 #ifdef __cplusplus
 }
 #endif

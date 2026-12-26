@@ -213,6 +213,8 @@ vk_common_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
          break;
       }
    }
+
+   vk_physical_device_override_identity(pdevice, pProperties);
 }
 
 void
