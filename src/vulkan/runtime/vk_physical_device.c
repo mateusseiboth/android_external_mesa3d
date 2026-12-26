@@ -25,7 +25,14 @@
 
 #include "vk_common_entrypoints.h"
 #include "vk_device.h"
+#include "vk_instance.h"
 #include "vk_util.h"
+
+#include "util/os_misc.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 VkResult
 vk_physical_device_init(struct vk_physical_device *pdevice,
@@ -64,6 +71,80 @@ void
 vk_physical_device_finish(struct vk_physical_device *physical_device)
 {
    vk_object_base_finish(&physical_device->base);
+}
+
+/* Clients that pick driver workarounds by vendor ID and never show it to the
+ * app: ANGLE (the app reads ANGLE's GL strings, which ANGLE overrides from
+ * ANGLE_GL_VENDOR and ANGLE_GL_RENDERER) and Android's UI renderer.
+ */
+static bool
+is_internal_client(const struct vk_instance *instance)
+{
+   const char *engine = instance->app_info.engine_name;
+   return engine != NULL &&
+          (strcmp(engine, "ANGLE") == 0 || strcmp(engine, "android framework") == 0);
+}
+
+static void
+override_uint(uint32_t *value, const char *option)
+{
+   const char *str = os_get_option(option);
+   if (str == NULL || str[0] == '\0')
+      return;
+
+   char *end;
+   const unsigned long parsed = strtoul(str, &end, 0);
+   if (end != str && *end == '\0' && parsed <= UINT32_MAX)
+      *value = (uint32_t)parsed;
+}
+
+static void
+override_string(char *value, size_t size, const char *option)
+{
+   const char *str = os_get_option(option);
+   if (str != NULL && str[0] != '\0')
+      snprintf(value, size, "%s", str);
+}
+
+static void
+override_driver(VkDriverId *id, char *name, char *info)
+{
+   uint32_t driver_id = *id;
+   override_uint(&driver_id, "MESA_VK_DRIVER_ID_OVERRIDE");
+   *id = (VkDriverId)driver_id;
+   override_string(name, VK_MAX_DRIVER_NAME_SIZE, "MESA_VK_DRIVER_NAME_OVERRIDE");
+   override_string(info, VK_MAX_DRIVER_INFO_SIZE, "MESA_VK_DRIVER_INFO_OVERRIDE");
+}
+
+void
+vk_physical_device_override_identity(const struct vk_physical_device *pdev,
+                                     VkPhysicalDeviceProperties2 *props)
+{
+   if (is_internal_client(pdev->instance))
+      return;
+
+   VkPhysicalDeviceProperties *p = &props->properties;
+   override_uint(&p->vendorID, "MESA_VK_VENDOR_ID_OVERRIDE");
+   override_uint(&p->deviceID, "MESA_VK_DEVICE_ID_OVERRIDE");
+   override_uint(&p->driverVersion, "MESA_VK_DRIVER_VERSION_OVERRIDE");
+   override_string(p->deviceName, sizeof(p->deviceName), "MESA_VK_DEVICE_NAME_OVERRIDE");
+
+   vk_foreach_struct(ext, props->pNext) {
+      switch (ext->sType) {
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
+         VkPhysicalDeviceDriverProperties *driver = (void *)ext;
+         override_driver(&driver->driverID, driver->driverName, driver->driverInfo);
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
+         VkPhysicalDeviceVulkan12Properties *vk12 = (void *)ext;
+         override_driver(&vk12->driverID, vk12->driverName, vk12->driverInfo);
+         break;
+      }
+      default:
+         break;
+      }
+   }
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

@@ -130,15 +130,24 @@ create_version_string(struct gl_context *ctx, const char *prefix)
 {
    static const int max = 100;
 
+   /* LineageOS for PCs (#636): an app shown a phone GPU reads that driver's
+    * text after the version number in place of "Mesa <version>". The number
+    * stays the one this context supports.
+    */
+   const char *info = os_get_option("MESA_GL_VERSION_INFO_OVERRIDE");
+   if (info == NULL || info[0] == '\0')
+      info = "Mesa " PACKAGE_VERSION MESA_GIT_SHA1;
+
    ctx->VersionString = malloc(max);
    if (ctx->VersionString) {
       snprintf(ctx->VersionString, max,
-		     "%s%u.%u%s Mesa " PACKAGE_VERSION MESA_GIT_SHA1,
+		     "%s%u.%u%s %s",
 		     prefix,
 		     ctx->Version / 10, ctx->Version % 10,
 		     _mesa_is_desktop_gl_core(ctx) ? " (Core Profile)" :
                      (_mesa_is_desktop_gl_compat(ctx) && ctx->Version >= 32) ?
-                        " (Compatibility Profile)" : ""
+                        " (Compatibility Profile)" : "",
+		     info
 		     );
    }
 }
