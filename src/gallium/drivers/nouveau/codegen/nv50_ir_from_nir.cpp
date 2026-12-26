@@ -2817,6 +2817,31 @@ Converter::visit(nir_alu_instr *insn)
       mkOp1(OP_SPLIT, dType, getSSA(), getSrc(&insn->src[0]))->setDef(1, newDefs[0]);
       break;
    }
+   /* A 16-bit value lives in the low half of a 32-bit register: convert()
+    * never allocates less than 4 bytes. nir_lower_alu_width turns
+    * unpack_half_2x16 into f2f32 of unpack_32_2x16, and nir_lower_pack
+    * splits that, so every shader using unpackHalf2x16() reaches these.
+    * Without them the whole shader fails to translate.
+    *
+    * No CVT to U16 here: on GV100+ integer conversions go through F32
+    * (GV100LoweringPass::handleI2I) and would saturate.
+    */
+   case nir_op_unpack_32_2x16_split_x: {
+      LValues &newDefs = convert(&insn->def);
+      mkOp2(OP_AND, TYPE_U32, newDefs[0], getSrc(&insn->src[0]), loadImm(NULL, 0xffff));
+      break;
+   }
+   case nir_op_unpack_32_2x16_split_y: {
+      LValues &newDefs = convert(&insn->def);
+      mkOp2(OP_SHR, TYPE_U32, newDefs[0], getSrc(&insn->src[0]), loadImm(NULL, 16));
+      break;
+   }
+   case nir_op_pack_32_2x16_split: {
+      LValues &newDefs = convert(&insn->def);
+      mkOp3(OP_INSBF, TYPE_U32, newDefs[0], getSrc(&insn->src[1]), mkImm(0x1010),
+            getSrc(&insn->src[0]));
+      break;
+   }
    // special instructions
    case nir_op_fsign:
    case nir_op_isign: {
