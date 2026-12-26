@@ -450,8 +450,19 @@ crocus_is_format_supported(struct pipe_screen *pscreen,
    if (format == ISL_FORMAT_UNSUPPORTED)
       return false;
 
-   /* no stencil texturing prior to haswell */
-   if (devinfo->verx10 < 75) {
+   /* No stencil texturing before gen7. Gen7 (Ivy Bridge and Haswell alike)
+    * cannot sample the W-tiled stencil buffer either, but samples the R8_UINT
+    * shadow copy crocus keeps of it (crocus_resource_create_with_modifiers,
+    * crocus_update_stencil_shadow), which blorp fills from W-tiled stencil on
+    * every gen7. i965 left Ivy Bridge out because integer textures with a
+    * border color are broken there; that already holds for every other
+    * integer format crocus offers on Ivy Bridge, and OpenGL ES has no border
+    * color in core. Stencil texturing was the one feature Ivy Bridge lacked
+    * for OpenGL ES 3.1; without it a game that only asks for 3.1 or 3.2
+    * (bgfx, My Talking Tom 2) got no context and stayed on its splash screen
+    * (#454).
+    */
+   if (devinfo->ver < 7) {
       if (pformat == PIPE_FORMAT_S8_UINT ||
           pformat == PIPE_FORMAT_X24S8_UINT ||
           pformat == PIPE_FORMAT_S8X24_UINT ||
