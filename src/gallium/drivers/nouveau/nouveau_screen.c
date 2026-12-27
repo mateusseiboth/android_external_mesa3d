@@ -116,9 +116,12 @@ nouveau_context_create_fence_fd(struct pipe_context *pipe,
 {
    struct nouveau_fence *fence = NULL;
 
+   /* *pfence is an output only: callers such as the DRI frontend's
+    * handle_in_fence() pass an uninitialized local, so it must not be
+    * dereferenced or unreferenced here.
+    */
    assert(type == PIPE_FD_TYPE_NATIVE_SYNC);
    nouveau_fence_new_fd(nouveau_context(pipe)->screen, fd, &fence);
-   nouveau_fence_ref(NULL, (struct nouveau_fence **)pfence);
    *pfence = (struct pipe_fence_handle *)fence;
 }
 
@@ -133,7 +136,8 @@ nouveau_context_fence_server_sync(struct pipe_context *pipe,
 {
    struct nouveau_fence *fence = nouveau_fence(pfence);
 
-   if (fence->fd >= 0)
+   /* NULL when create_fence_fd could not dup the sync file. */
+   if (fence && fence->fd >= 0)
       sync_wait(fence->fd, -1);
 }
 
