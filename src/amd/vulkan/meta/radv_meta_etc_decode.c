@@ -68,12 +68,18 @@ decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image_view *src_iview
    radv_unaligned_dispatch(cmd_buffer, extent->width, extent->height, extent->depth);
 }
 
+/* One view of the compressed plane and one of the decoded plane 1. The
+ * copy writes each layer of a 2D image through a single layer view, and on
+ * GFX10+ only a single layer view gets the non-BC view (nbc_view) on the
+ * small mip levels. A view of several layers is clamped to the level 0
+ * pitch, so it can miss the last blocks of those levels and, for the upper
+ * layers, read another place than the copy wrote. Callers pass one layer of
+ * a 2D image, or layer 0 of a 3D image.
+ */
 static void
-decode_etc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, uint32_t mip_level,
-                  uint32_t base_layer, uint32_t layer_count, const VkOffset3D *offset, const VkExtent3D *extent)
+init_etc_views(struct radv_device *device, struct radv_image *image, uint32_t mip_level, uint32_t base_layer,
+               uint32_t layer_count, struct radv_image_view *src_iview, struct radv_image_view *dst_iview)
 {
-   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-
    VkFormat load_format = vk_texcompress_etc2_load_format(image->vk.format);
 
    const VkImageViewUsageCreateInfo src_iview_usage_info = {
@@ -81,9 +87,8 @@ decode_etc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, 
       .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
    };
 
-   struct radv_image_view src_iview;
    radv_image_view_init(
-      &src_iview, device,
+      src_iview, device,
       &(VkImageViewCreateInfo){
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
          .pNext = &src_iview_usage_info,
@@ -109,9 +114,8 @@ decode_etc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, 
       .usage = VK_IMAGE_USAGE_STORAGE_BIT,
    };
 
-   struct radv_image_view dst_iview;
    radv_image_view_init(
-      &dst_iview, device,
+      dst_iview, device,
       &(VkImageViewCreateInfo){
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
          .pNext = &dst_iview_usage_info,
@@ -129,6 +133,16 @@ decode_etc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, 
             },
       },
       NULL);
+}
+
+static void
+decode_etc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, uint32_t mip_level,
+                  uint32_t base_layer, uint32_t layer_count, const VkOffset3D *offset, const VkExtent3D *extent)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   struct radv_image_view src_iview, dst_iview;
+
+   init_etc_views(device, image, mip_level, base_layer, layer_count, &src_iview, &dst_iview);
 
    decode_etc(cmd_buffer, &src_iview, &dst_iview, offset, extent);
 
@@ -150,9 +164,7 @@ radv_meta_decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *imag
    }
 
    /* One layer at a time with the same single layer view as the copy, see
-    * radv_meta_decode_astc(). A view of several layers gets no non-BC view on
-    * the small mip levels, so it can miss their last blocks and, for the
-    * upper layers, read another place than the copy wrote.
+    * init_etc_views().
     */
    const uint32_t layer_count = vk_image_subresource_layer_count(&image->vk, subresource);
    const VkOffset3D layer_offset = {offset.x, offset.y, 0};
@@ -184,88 +196,10 @@ radv_meta_decode_etc_indirect(struct radv_cmd_buffer *cmd_buffer,
    for (uint32_t i = 0; i < copy_count; i++) {
       const VkImageSubresourceLayers *imageSubresource = &pCopyMemoryToImageIndirectInfo->pImageSubresources[i];
 
-      VkFormat load_format = vk_texcompress_etc2_load_format(image->vk.format);
-      VkFormat store_format = vk_texcompress_etc2_store_format(image->vk.format);
-
-      const VkImageViewUsageCreateInfo src_iview_usage_info = {
-         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-         .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
-      };
-
-      struct radv_image_view src_iview;
-      radv_image_view_init(&src_iview, device,
-                           &(VkImageViewCreateInfo){
-                              .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                              .pNext = &src_iview_usage_info,
-                              .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
-                              .image = radv_image_to_handle(image),
-                              .viewType = vk_texcompress_etc2_image_view_type(image->vk.image_type),
-                              .format = load_format,
-                              .subresourceRange =
-                                 {
-                                    .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                                    .baseMipLevel = imageSubresource->mipLevel,
-                                    .levelCount = 1,
-                                    .baseArrayLayer = 0,
-                                    .layerCount = imageSubresource->baseArrayLayer +
-                                                  vk_image_subresource_layer_count(&image->vk, imageSubresource),
-                                 },
-                           },
-                           NULL);
-
-      const VkImageViewUsageCreateInfo dst_iview_usage_info = {
-         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-         .usage = VK_IMAGE_USAGE_STORAGE_BIT,
-      };
-
-      struct radv_image_view dst_iview;
-      radv_image_view_init(&dst_iview, device,
-                           &(VkImageViewCreateInfo){
-                              .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                              .pNext = &dst_iview_usage_info,
-                              .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
-                              .image = radv_image_to_handle(image),
-                              .viewType = vk_texcompress_etc2_image_view_type(image->vk.image_type),
-                              .format = store_format,
-                              .subresourceRange =
-                                 {
-                                    .aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT,
-                                    .baseMipLevel = imageSubresource->mipLevel,
-                                    .levelCount = 1,
-                                    .baseArrayLayer = 0,
-                                    .layerCount = imageSubresource->baseArrayLayer +
-                                                  vk_image_subresource_layer_count(&image->vk, imageSubresource),
-                                 },
-                           },
-                           NULL);
-
-      radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                 device->meta_state.etc_decode.pipeline_layout, 2,
-                                 (VkDescriptorGetInfoEXT[]){{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
-                                                             .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                                             .data.pSampledImage =
-                                                                (VkDescriptorImageInfo[]){
-                                                                   {.sampler = VK_NULL_HANDLE,
-                                                                    .imageView = radv_image_view_to_handle(&src_iview),
-                                                                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
-                                                                }},
-                                                            {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
-                                                             .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                                                             .data.pStorageImage = (VkDescriptorImageInfo[]){
-                                                                {
-                                                                   .sampler = VK_NULL_HANDLE,
-                                                                   .imageView = radv_image_view_to_handle(&dst_iview),
-                                                                   .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                                                },
-                                                             }}});
-
       const uint64_t copy_addr = pCopyMemoryToImageIndirectInfo->copyAddressRange.address +
                                  i * pCopyMemoryToImageIndirectInfo->copyAddressRange.stride;
 
       const uint32_t constants[4] = {copy_addr, copy_addr >> 32, image->vk.format, image->vk.image_type};
-
-      radv_meta_push_constants(cmd_buffer, device->meta_state.etc_decode.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                               0, sizeof(constants), constants);
 
       const uint64_t extent_addr = copy_addr + offsetof(VkCopyMemoryToImageIndirectCommandKHR, imageExtent);
 
@@ -274,9 +208,48 @@ radv_meta_decode_etc_indirect(struct radv_cmd_buffer *cmd_buffer,
          .unaligned = true,
       };
 
-      radv_compute_dispatch(cmd_buffer, &info);
+      /* One layer per dispatch with the same single layer view as the copy,
+       * see init_etc_views(). The command in memory holds the offset and
+       * extent of one layer of a 2D image (depth 1), so the shader addresses
+       * layer 0 of the view. A 3D image keeps one view of layer 0 and the
+       * shader walks its depth from the command.
+       */
+      const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
+      const uint32_t base_layer = is_3d ? 0 : imageSubresource->baseArrayLayer;
+      const uint32_t layer_count = is_3d ? 1 : vk_image_subresource_layer_count(&image->vk, imageSubresource);
 
-      radv_image_view_finish(&src_iview);
-      radv_image_view_finish(&dst_iview);
+      for (uint32_t layer = 0; layer < layer_count; layer++) {
+         struct radv_image_view src_iview, dst_iview;
+
+         init_etc_views(device, image, imageSubresource->mipLevel, base_layer + layer, 1, &src_iview, &dst_iview);
+
+         radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                    device->meta_state.etc_decode.pipeline_layout, 2,
+                                    (VkDescriptorGetInfoEXT[]){{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                                                                .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                                                .data.pSampledImage =
+                                                                   (VkDescriptorImageInfo[]){
+                                                                      {.sampler = VK_NULL_HANDLE,
+                                                                       .imageView = radv_image_view_to_handle(&src_iview),
+                                                                       .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+                                                                   }},
+                                                               {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                                                                .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                                .data.pStorageImage = (VkDescriptorImageInfo[]){
+                                                                   {
+                                                                      .sampler = VK_NULL_HANDLE,
+                                                                      .imageView = radv_image_view_to_handle(&dst_iview),
+                                                                      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                                                   },
+                                                                }}});
+
+         radv_meta_push_constants(cmd_buffer, device->meta_state.etc_decode.pipeline_layout,
+                                  VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants);
+
+         radv_compute_dispatch(cmd_buffer, &info);
+
+         radv_image_view_finish(&src_iview);
+         radv_image_view_finish(&dst_iview);
+      }
    }
 }
