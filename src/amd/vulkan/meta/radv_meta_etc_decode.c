@@ -68,18 +68,11 @@ decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image_view *src_iview
    radv_unaligned_dispatch(cmd_buffer, extent->width, extent->height, extent->depth);
 }
 
-void
-radv_meta_decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout layout,
-                     const VkImageSubresourceLayers *subresource, VkOffset3D offset, VkExtent3D extent)
+static void
+decode_etc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, uint32_t mip_level,
+                  uint32_t base_layer, uint32_t layer_count, const VkOffset3D *offset, const VkExtent3D *extent)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-
-   const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
-   const uint32_t base_slice = is_3d ? offset.z : subresource->baseArrayLayer;
-   const uint32_t slice_count = is_3d ? extent.depth : vk_image_subresource_layer_count(&image->vk, subresource);
-
-   extent = vk_image_sanitize_extent(&image->vk, extent);
-   offset = vk_image_sanitize_offset(&image->vk, offset);
 
    VkFormat load_format = vk_texcompress_etc2_load_format(image->vk.format);
 
@@ -101,10 +94,10 @@ radv_meta_decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *imag
          .subresourceRange =
             {
                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-               .baseMipLevel = subresource->mipLevel,
+               .baseMipLevel = mip_level,
                .levelCount = 1,
-               .baseArrayLayer = 0,
-               .layerCount = subresource->baseArrayLayer + vk_image_subresource_layer_count(&image->vk, subresource),
+               .baseArrayLayer = base_layer,
+               .layerCount = layer_count,
             },
       },
       NULL);
@@ -129,19 +122,46 @@ radv_meta_decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *imag
          .subresourceRange =
             {
                .aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT,
-               .baseMipLevel = subresource->mipLevel,
+               .baseMipLevel = mip_level,
                .levelCount = 1,
-               .baseArrayLayer = 0,
-               .layerCount = subresource->baseArrayLayer + vk_image_subresource_layer_count(&image->vk, subresource),
+               .baseArrayLayer = base_layer,
+               .layerCount = layer_count,
             },
       },
       NULL);
 
-   decode_etc(cmd_buffer, &src_iview, &dst_iview, &(VkOffset3D){offset.x, offset.y, base_slice},
-              &(VkExtent3D){extent.width, extent.height, slice_count});
+   decode_etc(cmd_buffer, &src_iview, &dst_iview, offset, extent);
 
    radv_image_view_finish(&src_iview);
    radv_image_view_finish(&dst_iview);
+}
+
+void
+radv_meta_decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout layout,
+                     const VkImageSubresourceLayers *subresource, VkOffset3D offset, VkExtent3D extent)
+{
+   extent = vk_image_sanitize_extent(&image->vk, extent);
+   offset = vk_image_sanitize_offset(&image->vk, offset);
+
+   /* A 3D image has one layer, the shader walks its depth slices. */
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D) {
+      decode_etc_layers(cmd_buffer, image, subresource->mipLevel, 0, 1, &offset, &extent);
+      return;
+   }
+
+   /* One layer at a time with the same single layer view as the copy, see
+    * radv_meta_decode_astc(). A view of several layers gets no non-BC view on
+    * the small mip levels, so it can miss their last blocks and, for the
+    * upper layers, read another place than the copy wrote.
+    */
+   const uint32_t layer_count = vk_image_subresource_layer_count(&image->vk, subresource);
+   const VkOffset3D layer_offset = {offset.x, offset.y, 0};
+   const VkExtent3D layer_extent = {extent.width, extent.height, 1};
+
+   for (uint32_t i = 0; i < layer_count; i++) {
+      decode_etc_layers(cmd_buffer, image, subresource->mipLevel, subresource->baseArrayLayer + i, 1, &layer_offset,
+                        &layer_extent);
+   }
 }
 
 void

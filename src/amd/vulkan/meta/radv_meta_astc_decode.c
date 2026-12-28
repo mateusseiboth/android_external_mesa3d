@@ -85,42 +85,60 @@ image_view_init(struct radv_device *device, struct radv_image *image, VkFormat f
             .aspectMask = aspectMask,
             .baseMipLevel = baseMipLevel,
             .levelCount = 1,
-            .baseArrayLayer = 0,
-            .layerCount = baseArrayLayer + layerCount,
+            .baseArrayLayer = baseArrayLayer,
+            .layerCount = layerCount,
          },
    };
 
    radv_image_view_init(iview, device, &iview_create_info, NULL);
 }
 
+static void
+decode_astc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout layout,
+                   uint32_t mip_level, uint32_t base_layer, uint32_t layer_count, const VkOffset3D *offset,
+                   const VkExtent3D *extent)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   struct radv_image_view src_iview, dst_iview;
+
+   image_view_init(device, image, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_SAMPLED_BIT,
+                   mip_level, base_layer, layer_count, &src_iview);
+   image_view_init(device, image, VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_ASPECT_PLANE_1_BIT, VK_IMAGE_USAGE_STORAGE_BIT,
+                   mip_level, base_layer, layer_count, &dst_iview);
+
+   decode_astc(cmd_buffer, &src_iview, &dst_iview, layout, offset, extent);
+
+   radv_image_view_finish(&src_iview);
+   radv_image_view_finish(&dst_iview);
+}
+
 void
 radv_meta_decode_astc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout layout,
                       const VkImageSubresourceLayers *subresource, VkOffset3D offset, VkExtent3D extent)
 {
-   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-
-   const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
-   const uint32_t base_slice = is_3d ? offset.z : subresource->baseArrayLayer;
-   const uint32_t slice_count = is_3d ? extent.depth : vk_image_subresource_layer_count(&image->vk, subresource);
-
    extent = vk_image_sanitize_extent(&image->vk, extent);
    offset = vk_image_sanitize_offset(&image->vk, offset);
 
-   struct radv_image_view src_iview, dst_iview;
-   image_view_init(device, image, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_SAMPLED_BIT,
-                   subresource->mipLevel, subresource->baseArrayLayer,
-                   vk_image_subresource_layer_count(&image->vk, subresource), &src_iview);
-   image_view_init(device, image, VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_ASPECT_PLANE_1_BIT, VK_IMAGE_USAGE_STORAGE_BIT,
-                   subresource->mipLevel, subresource->baseArrayLayer,
-                   vk_image_subresource_layer_count(&image->vk, subresource), &dst_iview);
+   /* A 3D image has one layer, the shader walks its depth slices. */
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D) {
+      decode_astc_layers(cmd_buffer, image, layout, subresource->mipLevel, 0, 1, &offset, &extent);
+      return;
+   }
 
-   VkExtent3D extent_copy = {
-      .width = extent.width,
-      .height = extent.height,
-      .depth = slice_count,
-   };
-   decode_astc(cmd_buffer, &src_iview, &dst_iview, layout, &(VkOffset3D){offset.x, offset.y, base_slice}, &extent_copy);
+   /* Decode a 2D image one layer at a time, with the same single layer view
+    * as the copy that wrote the blocks. Only a single layer view gets the
+    * non-BC view (nbc_view) on the small mip levels. A view of several layers
+    * is clamped to the level 0 pitch instead, so with ASTC 5x5 to 12x12 the
+    * last column and row of blocks of those levels fell outside the view, and
+    * for the upper layers it did not address what the copy wrote. Those
+    * blocks read as zero and decoded to the magenta error color.
+    */
+   const uint32_t layer_count = vk_image_subresource_layer_count(&image->vk, subresource);
+   const VkOffset3D layer_offset = {offset.x, offset.y, 0};
+   const VkExtent3D layer_extent = {extent.width, extent.height, 1};
 
-   radv_image_view_finish(&src_iview);
-   radv_image_view_finish(&dst_iview);
+   for (uint32_t i = 0; i < layer_count; i++) {
+      decode_astc_layers(cmd_buffer, image, layout, subresource->mipLevel, subresource->baseArrayLayer + i, 1,
+                         &layer_offset, &layer_extent);
+   }
 }
