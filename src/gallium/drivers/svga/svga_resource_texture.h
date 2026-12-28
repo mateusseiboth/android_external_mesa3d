@@ -93,6 +93,23 @@ struct svga_texture
    struct svga_host_surface_cache_key backed_key;
    struct svga_winsys_surface *backed_handle;
    unsigned backed_age;
+
+   /**
+    * One plane of a buffer that holds several, such as YV12 or NV12 from a
+    * video decoder: the device binds a surface to a whole guest memory object
+    * and samples it with the surface's own size and pitch, so a plane that
+    * starts inside the buffer, or has another pitch, cannot be a view of it.
+    * The texture is then a surface of the plane's own, and its pixels are
+    * copied from the imported surface's memory before a draw samples it, at
+    * most once between two flushes. NULL for any other texture.
+    */
+   struct {
+      struct svga_winsys_surface *source;
+      unsigned offset;
+      unsigned stride;
+      const struct svga_context *copied_by;
+      uint64_t copied_at_flush;
+   } plane;
 };
 
 
@@ -268,6 +285,9 @@ struct pipe_resource *
 svga_texture_from_handle(struct pipe_screen * screen,
                          const struct pipe_resource *template,
                          struct winsys_handle *whandle);
+
+void
+svga_texture_copy_bound_planes(struct svga_context *svga);
 
 bool
 svga_texture_generate_mipmap(struct pipe_context *pipe,
