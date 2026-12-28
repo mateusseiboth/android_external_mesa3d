@@ -445,6 +445,12 @@ svga_resource_destroy(struct pipe_screen *screen,
       if (tex->backed_handle)
          svga_screen_surface_destroy(ss, &tex->backed_key, to_invalidate, &tex->backed_handle);
 
+      /* The imported buffer a plane texture copies its pixels from */
+      if (tex->plane.source) {
+         ss->sws->surface_reference(ss->sws, &tex->plane.source, NULL);
+         p_atomic_dec(&ss->num_plane_copies);
+      }
+
       p_atomic_add(&ss->hud.total_resource_bytes, -tex->size);
 
       FREE(tex->defined);

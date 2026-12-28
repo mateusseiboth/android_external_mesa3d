@@ -47,6 +47,7 @@
 #include "loader_dri_helper.h"
 #include "kopper_interface.h"
 #include "loader.h"
+#include "util/detect_os.h"
 #include "util/u_debug.h"
 #include "util/macros.h"
 #include "dri_util.h"
@@ -251,7 +252,14 @@ dri_screen_create_for_driver(struct gbm_dri_device *dri, char *driver_name, bool
    bool swrast = driver_name == NULL; /* If it's pure swrast, not just swkms. */
    enum dri_screen_type type = DRI_SCREEN_SWRAST;
    if (!swrast) {
-      if (!strcmp(driver_name, "zink"))
+      /* Kopper is not built for Android (kopper_stubs.c), and its screen
+       * creation returns NULL there without a word. Zink then never started
+       * in a gbm device, gbm fell back to kms_swrast, which cannot make
+       * buffers on a render node, and on an NVIDIA Blackwell, whose OpenGL is
+       * Zink only, Android's gralloc allocated nothing. Zink opens the DRM
+       * device as a DRI3 screen on Android, as EGL's Android platform does.
+       */
+      if (!strcmp(driver_name, "zink") && !DETECT_OS_ANDROID)
          type = DRI_SCREEN_KOPPER;
       else if (!strcmp(driver_name, "kms_swrast"))
          type = DRI_SCREEN_KMS_SWRAST;

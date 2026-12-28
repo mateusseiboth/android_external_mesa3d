@@ -22,6 +22,7 @@
 #include "svga_swtnl.h"
 #include "svga_debug.h"
 #include "svga_resource_buffer.h"
+#include "svga_resource_texture.h"
 
 
 static enum pipe_error
@@ -264,6 +265,8 @@ svga_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
 
    if (!indirect && !u_trim_pipe_prim(info->mode, &count))
       goto done;
+
+   svga_texture_copy_bound_planes(svga);
 
    needed_swtnl = svga->state.sw.need_swtnl;
 

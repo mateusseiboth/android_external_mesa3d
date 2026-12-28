@@ -73,6 +73,9 @@ struct svga_screen
 
    struct svga_host_surface_cache cache;
 
+   /** Textures that are a copied plane of an imported buffer (atomic) */
+   uint32_t num_plane_copies;
+
    /** Atomic HUD counters */
    struct {
       /** Memory used by all resources (buffers and surfaces) */

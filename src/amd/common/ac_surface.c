@@ -4568,16 +4568,11 @@ gfx12_surface_compute_nbc_view(struct ac_addrlib *addrlib, const struct radeon_i
    input.size = sizeof(ADDR3_COMPUTE_NONBLOCKCOMPRESSEDVIEW_INPUT);
    input.swizzleMode = surf->u.gfx9.swizzle_mode;
    input.resourceType = (AddrResourceType)surf->u.gfx9.resource_type;
-   switch (surf->bpe) {
-   case 8:
-      input.format = ADDR_FMT_BC1;
-      break;
-   case 16:
-      input.format = ADDR_FMT_BC3;
-      break;
-   default:
-      assert(0);
-   }
+   /* Pass the real block format. With BC1/BC3 addrlib lays the view out
+    * with 4x4 blocks, which is wrong for ASTC 5x4 to 12x12: the mip offset
+    * and size come from another layout than the one of the surface.
+    */
+   input.format = bpe_to_format(surf);
    input.unAlignedDims.width = surf_info->width;
    input.unAlignedDims.height = surf_info->height;
    input.numMipLevels = surf_info->levels;
@@ -4611,16 +4606,11 @@ gfx10_surface_compute_nbc_view(struct ac_addrlib *addrlib, const struct radeon_i
    input.size = sizeof(ADDR2_COMPUTE_NONBLOCKCOMPRESSEDVIEW_INPUT);
    input.swizzleMode = surf->u.gfx9.swizzle_mode;
    input.resourceType = (AddrResourceType)surf->u.gfx9.resource_type;
-   switch (surf->bpe) {
-   case 8:
-      input.format = ADDR_FMT_BC1;
-      break;
-   case 16:
-      input.format = ADDR_FMT_BC3;
-      break;
-   default:
-      assert(0);
-   }
+   /* Pass the real block format. With BC1/BC3 addrlib lays the view out
+    * with 4x4 blocks, which is wrong for ASTC 5x4 to 12x12: the mip offset
+    * and size come from another layout than the one of the surface.
+    */
+   input.format = bpe_to_format(surf);
    input.width = surf_info->width;
    input.height = surf_info->height;
    input.numSlices = surf_info->array_size;

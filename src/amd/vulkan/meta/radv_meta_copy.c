@@ -738,21 +738,31 @@ radv_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyI
 
       const enum util_format_layout format_layout = radv_format_description(dst_image->vk.format)->layout;
       for (unsigned r = 0; r < pCopyImageInfo->regionCount; r++) {
-         VkExtent3D dst_extent = pCopyImageInfo->pRegions[r].extent;
+         const VkImageCopy2 *region = &pCopyImageInfo->pRegions[r];
+         VkExtent3D dst_extent = region->extent;
          if (src_image->vk.format != dst_image->vk.format) {
-            dst_extent.width = dst_extent.width / vk_format_get_blockwidth(src_image->vk.format) *
-                               vk_format_get_blockwidth(dst_image->vk.format);
-            dst_extent.height = dst_extent.height / vk_format_get_blockheight(src_image->vk.format) *
-                                vk_format_get_blockheight(dst_image->vk.format);
+            /* The extent is in texels of the source. At the edge of a level
+             * it can end in a partial block, which the copy moved whole, so
+             * round up to blocks before scaling to destination texels, and
+             * clamp to the destination level. Truncating dropped the last
+             * column and row of blocks from the decode.
+             */
+            const VkExtent3D dst_level =
+               vk_image_mip_level_extent(&dst_image->vk, region->dstSubresource.mipLevel);
+            const uint32_t blocks_w = DIV_ROUND_UP(dst_extent.width, vk_format_get_blockwidth(src_image->vk.format));
+            const uint32_t blocks_h = DIV_ROUND_UP(dst_extent.height, vk_format_get_blockheight(src_image->vk.format));
+
+            dst_extent.width =
+               MIN2(blocks_w * vk_format_get_blockwidth(dst_image->vk.format), dst_level.width - region->dstOffset.x);
+            dst_extent.height = MIN2(blocks_h * vk_format_get_blockheight(dst_image->vk.format),
+                                     dst_level.height - region->dstOffset.y);
          }
          if (format_layout == UTIL_FORMAT_LAYOUT_ASTC) {
-            radv_meta_decode_astc(cmd_buffer, dst_image, pCopyImageInfo->dstImageLayout,
-                                  &pCopyImageInfo->pRegions[r].dstSubresource, pCopyImageInfo->pRegions[r].dstOffset,
-                                  dst_extent);
+            radv_meta_decode_astc(cmd_buffer, dst_image, pCopyImageInfo->dstImageLayout, &region->dstSubresource,
+                                  region->dstOffset, dst_extent);
          } else {
-            radv_meta_decode_etc(cmd_buffer, dst_image, pCopyImageInfo->dstImageLayout,
-                                 &pCopyImageInfo->pRegions[r].dstSubresource, pCopyImageInfo->pRegions[r].dstOffset,
-                                 dst_extent);
+            radv_meta_decode_etc(cmd_buffer, dst_image, pCopyImageInfo->dstImageLayout, &region->dstSubresource,
+                                 region->dstOffset, dst_extent);
          }
       }
    }

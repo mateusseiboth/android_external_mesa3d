@@ -18,6 +18,11 @@
 #include "util/u_memory.h"
 #include "util/u_resource.h"
 #include "util/u_upload_mgr.h"
+#include "util/log.h"
+#include "util/u_atomic.h"
+#include "util/box.h"
+
+#include <unistd.h>
 
 #include "svga_cmd.h"
 #include "svga_format.h"
@@ -1122,6 +1127,147 @@ fail_notex:
 }
 
 
+/**
+ * Whether the handle is one plane of a buffer that holds several (YV12, NV12,
+ * P010): a plane that starts inside the buffer, a plane after the first, or
+ * the first plane of an image whose other planes are already chained to it.
+ */
+static bool
+is_plane_of_shared_buffer(const struct pipe_resource *template,
+                          const struct winsys_handle *whandle)
+{
+   return whandle->offset != 0 || whandle->plane != 0 ||
+          template->next != NULL;
+}
+
+
+/**
+ * Import one plane of a buffer that holds several as a texture of its own,
+ * whose pixels are copied from the buffer before a draw samples them (see
+ * svga_texture::plane). Before, a plane at an offset was refused ("Attempt to
+ * import unsupported winsys offset") and the first plane was sampled with the
+ * whole buffer's size and pitch, so no EGLImage could be made of a software
+ * video decoder's YV12 frame and SurfaceFlinger aborted on it.
+ */
+static struct pipe_resource *
+svga_texture_from_plane_handle(struct pipe_screen *screen,
+                               const struct pipe_resource *template,
+                               struct winsys_handle *whandle)
+{
+   struct svga_screen *ss = svga_screen(screen);
+   struct svga_winsys_screen *sws = ss->sws;
+
+   /* The pixels are read from the guest memory of a guest-backed surface,
+    * and the buffer's size comes from the handle's file descriptor.
+    */
+   if (!sws->have_gb_objects || whandle->type != WINSYS_HANDLE_TYPE_FD ||
+       !(template->bind & PIPE_BIND_SAMPLER_VIEW))
+      return NULL;
+
+   const unsigned row_bytes =
+      util_format_get_stride(template->format, template->width0);
+   const unsigned rows =
+      util_format_get_nblocksy(template->format, template->height0);
+   if (row_bytes == 0 || rows == 0 || whandle->stride < row_bytes)
+      return NULL;
+
+   /* The layout comes from another process: never read past the buffer. */
+   const off_t size = lseek((int)whandle->handle, 0, SEEK_END);
+   const uint64_t end = (uint64_t)whandle->offset +
+                        (uint64_t)whandle->stride * (rows - 1) + row_bytes;
+   if (size < 0 || end > (uint64_t)size)
+      return NULL;
+
+   struct winsys_handle whole = *whandle;
+   whole.offset = 0;
+   enum SVGA3dSurfaceFormat format = 0;
+   struct svga_winsys_surface *source =
+      sws->surface_from_handle(sws, &whole, &format);
+   if (!source)
+      return NULL;
+
+   struct pipe_resource plane_template = *template;
+   plane_template.bind = PIPE_BIND_SAMPLER_VIEW;
+   struct pipe_resource *res = svga_texture_create(screen, &plane_template);
+   if (!res) {
+      sws->surface_reference(sws, &source, NULL);
+      return NULL;
+   }
+
+   struct svga_texture *tex = svga_texture(res);
+   tex->plane.source = source;
+   tex->plane.offset = whandle->offset;
+   tex->plane.stride = whandle->stride;
+   p_atomic_inc(&ss->num_plane_copies);
+
+   static bool logged = false;
+   if (!logged) {
+      logged = true;
+      mesa_logi("svga: planes of shared YUV buffers are copied before use");
+   }
+
+   return res;
+}
+
+
+/**
+ * Copy into a plane texture the pixels its buffer holds now. The buffer is
+ * written by the CPU (a software video decoder maps it in its own process)
+ * straight into the guest memory the imported surface is bound to, so that
+ * memory is read as it is: a readback from the host could only bring older
+ * pixels. Once between two flushes is enough, since a producer can only
+ * write the buffer again after this frame released it.
+ */
+static void
+svga_texture_copy_plane(struct svga_context *svga, struct svga_texture *tex)
+{
+   if (tex->plane.copied_by == svga &&
+       tex->plane.copied_at_flush == svga->hud.num_flushes)
+      return;
+
+   bool retry, rebind;
+   const uint8_t *map = svga->swc->surface_map(svga->swc, tex->plane.source,
+                                               PIPE_MAP_READ, &retry, &rebind);
+   if (!map)
+      return;
+
+   struct pipe_box box;
+   u_box_2d(0, 0, tex->b.width0, tex->b.height0, &box);
+   svga->pipe.texture_subdata(&svga->pipe, &tex->b, 0,
+                              PIPE_MAP_WRITE | PIPE_MAP_DISCARD_WHOLE_RESOURCE,
+                              &box, map + tex->plane.offset,
+                              tex->plane.stride, 0);
+   svga->swc->surface_unmap(svga->swc, tex->plane.source, &rebind);
+
+   tex->plane.copied_by = svga;
+   tex->plane.copied_at_flush = svga->hud.num_flushes;
+}
+
+
+/**
+ * Bring the plane textures (svga_texture::plane) bound for sampling up to
+ * date before a draw.
+ */
+void
+svga_texture_copy_bound_planes(struct svga_context *svga)
+{
+   if (!p_atomic_read(&svga_screen(svga->pipe.screen)->num_plane_copies))
+      return;
+
+   for (unsigned shader = 0; shader < MESA_SHADER_STAGES; shader++) {
+      for (unsigned i = 0; i < svga->curr.num_sampler_views[shader]; i++) {
+         struct pipe_sampler_view *view = svga->curr.sampler_views[shader][i];
+         if (!view || !view->texture || view->texture->target == PIPE_BUFFER)
+            continue;
+
+         struct svga_texture *tex = svga_texture(view->texture);
+         if (tex->plane.source)
+            svga_texture_copy_plane(svga, tex);
+      }
+   }
+}
+
+
 struct pipe_resource *
 svga_texture_from_handle(struct pipe_screen *screen,
                          const struct pipe_resource *template,
@@ -1141,6 +1287,12 @@ svga_texture_from_handle(struct pipe_screen *screen,
        template->depth0 != 1) {
       return NULL;
    }
+
+   /* The device cannot bind a surface at an offset into a buffer, nor with
+    * another pitch than its own.
+    */
+   if (is_plane_of_shared_buffer(template, whandle))
+      return svga_texture_from_plane_handle(screen, template, whandle);
 
    srf = sws->surface_from_handle(sws, whandle, &format);
 
