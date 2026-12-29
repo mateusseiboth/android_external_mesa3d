@@ -9,6 +9,8 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "drm-uapi/drm_fourcc.h"
 #include "util/log.h"
@@ -33,6 +35,26 @@ static const struct u_grallocs {
    {.type = U_GRALLOC_TYPE_FALLBACK, .create = u_gralloc_fallback_create},
 };
 
+/* libui finds IMapper through the IAllocator service. In the process that
+ * serves IAllocator itself (a gralloc allocator that runs Mesa through GBM, as
+ * minigbm's gbm_mesa backend does when the GPU's OpenGL is Zink) the lookup
+ * returns the process's own binder, whose class is another copy of the AIDL
+ * interface. libui rejects it and aborts the process on "gralloc-mapper is
+ * missing" while the Vulkan driver enumerates its physical devices. Such a
+ * process sets MESA_GRALLOC_NO_IMAPPER=1 and gets the next gralloc instead: it
+ * allocates buffers and never imports one through ANativeWindow or
+ * AHardwareBuffer.
+ */
+static bool
+u_gralloc_is_skipped(enum u_gralloc_type type)
+{
+   if (type != U_GRALLOC_TYPE_GRALLOC4)
+      return false;
+
+   const char *no_imapper = getenv("MESA_GRALLOC_NO_IMAPPER");
+   return no_imapper && strcmp(no_imapper, "1") == 0;
+}
+
 static struct u_gralloc_cache {
    struct u_gralloc *u_gralloc;
    int refcount;
@@ -53,6 +75,9 @@ u_gralloc_create(enum u_gralloc_type type)
 
    for (int i = 0; i < ARRAY_SIZE(u_grallocs); i++) {
       if (u_grallocs[i].type != type && type != U_GRALLOC_TYPE_AUTO)
+         continue;
+
+      if (u_gralloc_is_skipped(u_grallocs[i].type))
          continue;
 
       u_gralloc_cache[type].u_gralloc = u_grallocs[i].create();
