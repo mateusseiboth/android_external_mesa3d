@@ -58,8 +58,11 @@ decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image_view *src_iview
 
    radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
 
+   /* The source can be a linear copy of the blocks (see decode_etc_layers),
+    * the destination is always plane 1 of the ETC2 image.
+    */
    unsigned push_constants[5] = {
-      offset->x, offset->y, offset->z, src_iview->image->vk.format, src_iview->image->vk.image_type,
+      offset->x, offset->y, offset->z, dst_iview->image->vk.format, dst_iview->image->vk.image_type,
    };
 
    radv_meta_push_constants(cmd_buffer, device->meta_state.etc_decode.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -75,12 +78,18 @@ decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image_view *src_iview
  * pitch, so it can miss the last blocks of those levels and, for the upper
  * layers, read another place than the copy wrote. Callers pass one layer of
  * a 2D image, or layer 0 of a 3D image.
+ *
+ * src_copy is a linear copy of the blocks of the level from
+ * radv_meta_gfx9_copy_decode_source, or VK_NULL_HANDLE to read the
+ * compressed plane in place.
  */
 static void
-init_etc_views(struct radv_device *device, struct radv_image *image, uint32_t mip_level, uint32_t base_layer,
-               uint32_t layer_count, struct radv_image_view *src_iview, struct radv_image_view *dst_iview)
+init_etc_views(struct radv_device *device, struct radv_image *image, VkImage src_copy, uint32_t mip_level,
+               uint32_t base_layer, uint32_t layer_count, struct radv_image_view *src_iview,
+               struct radv_image_view *dst_iview)
 {
    VkFormat load_format = vk_texcompress_etc2_load_format(image->vk.format);
+   const bool from_copy = src_copy != VK_NULL_HANDLE;
 
    const VkImageViewUsageCreateInfo src_iview_usage_info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
@@ -93,16 +102,16 @@ init_etc_views(struct radv_device *device, struct radv_image *image, uint32_t mi
          .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
          .pNext = &src_iview_usage_info,
          .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
-         .image = radv_image_to_handle(image),
+         .image = from_copy ? src_copy : radv_image_to_handle(image),
          .viewType = vk_texcompress_etc2_image_view_type(image->vk.image_type),
          .format = load_format,
          .subresourceRange =
             {
                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-               .baseMipLevel = mip_level,
+               .baseMipLevel = from_copy ? 0 : mip_level,
                .levelCount = 1,
-               .baseArrayLayer = base_layer,
-               .layerCount = layer_count,
+               .baseArrayLayer = from_copy ? 0 : base_layer,
+               .layerCount = from_copy ? 1 : layer_count,
             },
       },
       NULL);
@@ -136,18 +145,27 @@ init_etc_views(struct radv_device *device, struct radv_image *image, uint32_t mi
 }
 
 static void
-decode_etc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, uint32_t mip_level,
-                  uint32_t base_layer, uint32_t layer_count, const VkOffset3D *offset, const VkExtent3D *extent)
+decode_etc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout layout,
+                  uint32_t mip_level, uint32_t base_layer, uint32_t layer_count, const VkOffset3D *offset,
+                  const VkExtent3D *extent)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_image_view src_iview, dst_iview;
 
-   init_etc_views(device, image, mip_level, base_layer, layer_count, &src_iview, &dst_iview);
+   /* On GFX9 the view of a small level can miss its last column or row of
+    * blocks, the decode then reads them from a linear copy of the level.
+    */
+   VkImage src_copy =
+      radv_meta_gfx9_copy_decode_source(cmd_buffer, image, layout, vk_texcompress_etc2_load_format(image->vk.format),
+                                        mip_level, base_layer, offset, extent);
+
+   init_etc_views(device, image, src_copy, mip_level, base_layer, layer_count, &src_iview, &dst_iview);
 
    decode_etc(cmd_buffer, &src_iview, &dst_iview, offset, extent);
 
    radv_image_view_finish(&src_iview);
    radv_image_view_finish(&dst_iview);
+   radv_meta_gfx9_finish_decode_source(device, src_copy);
 }
 
 void
@@ -159,7 +177,7 @@ radv_meta_decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *imag
 
    /* A 3D image has one layer, the shader walks its depth slices. */
    if (image->vk.image_type == VK_IMAGE_TYPE_3D) {
-      decode_etc_layers(cmd_buffer, image, subresource->mipLevel, 0, 1, &offset, &extent);
+      decode_etc_layers(cmd_buffer, image, layout, subresource->mipLevel, 0, 1, &offset, &extent);
       return;
    }
 
@@ -171,8 +189,8 @@ radv_meta_decode_etc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *imag
    const VkExtent3D layer_extent = {extent.width, extent.height, 1};
 
    for (uint32_t i = 0; i < layer_count; i++) {
-      decode_etc_layers(cmd_buffer, image, subresource->mipLevel, subresource->baseArrayLayer + i, 1, &layer_offset,
-                        &layer_extent);
+      decode_etc_layers(cmd_buffer, image, layout, subresource->mipLevel, subresource->baseArrayLayer + i, 1,
+                        &layer_offset, &layer_extent);
    }
 }
 
@@ -221,7 +239,12 @@ radv_meta_decode_etc_indirect(struct radv_cmd_buffer *cmd_buffer,
       for (uint32_t layer = 0; layer < layer_count; layer++) {
          struct radv_image_view src_iview, dst_iview;
 
-         init_etc_views(device, image, imageSubresource->mipLevel, base_layer + layer, 1, &src_iview, &dst_iview);
+         /* The region is in GPU memory here, so the GFX9 copy of the
+          * blocks outside the view (radv_meta_gfx9_copy_decode_source)
+          * cannot be sized on the CPU.
+          */
+         init_etc_views(device, image, VK_NULL_HANDLE, imageSubresource->mipLevel, base_layer + layer, 1, &src_iview,
+                        &dst_iview);
 
          radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                     device->meta_state.etc_decode.pipeline_layout, 2,
