@@ -269,12 +269,6 @@ void radv_meta_buffer_to_image_cs(struct radv_cmd_buffer *cmd_buffer, struct rad
                                   struct radv_meta_blit2d_surf *dst, const VkOffset3D *offset,
                                   const VkExtent3D *extent);
 
-VkImage radv_meta_gfx9_copy_decode_source(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
-                                          VkImageLayout layout, VkFormat load_format, uint32_t mip_level,
-                                          uint32_t layer, const VkOffset3D *offset, const VkExtent3D *extent);
-
-void radv_meta_gfx9_finish_decode_source(struct radv_device *device, VkImage tmp);
-
 void radv_meta_image_to_image_cs(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_blit2d_surf *src,
                                  struct radv_meta_blit2d_surf *dst, const VkOffset3D *src_offset,
                                  const VkOffset3D *dst_offset, const VkExtent3D *extent);

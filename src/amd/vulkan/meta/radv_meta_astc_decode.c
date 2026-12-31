@@ -18,10 +18,7 @@ decode_astc(struct radv_cmd_buffer *cmd_buffer, struct radv_image_view *src_ivie
    struct radv_meta_state *state = &device->meta_state;
    struct vk_texcompress_astc_write_descriptor_buffer desc_buffer;
    struct radv_cmd_stream *cs = cmd_buffer->cs;
-   /* The source can be a linear copy of the blocks (see decode_astc_layers),
-    * the destination is always plane 1 of the ASTC image.
-    */
-   VkFormat format = dst_iview->image->vk.format;
+   VkFormat format = src_iview->image->vk.format;
    int blk_w = vk_format_get_blockwidth(format);
    int blk_h = vk_format_get_blockheight(format);
 
@@ -42,7 +39,7 @@ decode_astc(struct radv_cmd_buffer *cmd_buffer, struct radv_image_view *src_ivie
 
    radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
 
-   bool is_3Dimage = (dst_iview->image->vk.image_type == VK_IMAGE_TYPE_3D) ? true : false;
+   bool is_3Dimage = (src_iview->image->vk.image_type == VK_IMAGE_TYPE_3D) ? true : false;
    int push_constants[5] = {offset->x / blk_w, offset->y / blk_h, extent->width + offset->x, extent->height + offset->y,
                             is_3Dimage};
 
@@ -104,19 +101,8 @@ decode_astc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_image_view src_iview, dst_iview;
 
-   /* On GFX9 the view of a small level can miss its last column or row of
-    * blocks, the decode then reads them from a linear copy of the level.
-    */
-   VkImage src_copy = radv_meta_gfx9_copy_decode_source(cmd_buffer, image, layout, VK_FORMAT_R32G32B32A32_UINT,
-                                                        mip_level, base_layer, offset, extent);
-
-   if (src_copy != VK_NULL_HANDLE) {
-      image_view_init(device, radv_image_from_handle(src_copy), VK_FORMAT_R32G32B32A32_UINT,
-                      VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_SAMPLED_BIT, 0, 0, 1, &src_iview);
-   } else {
-      image_view_init(device, image, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_ASPECT_COLOR_BIT,
-                      VK_IMAGE_USAGE_SAMPLED_BIT, mip_level, base_layer, layer_count, &src_iview);
-   }
+   image_view_init(device, image, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_USAGE_SAMPLED_BIT,
+                   mip_level, base_layer, layer_count, &src_iview);
    image_view_init(device, image, VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_ASPECT_PLANE_1_BIT, VK_IMAGE_USAGE_STORAGE_BIT,
                    mip_level, base_layer, layer_count, &dst_iview);
 
@@ -124,7 +110,6 @@ decode_astc_layers(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
 
    radv_image_view_finish(&src_iview);
    radv_image_view_finish(&dst_iview);
-   radv_meta_gfx9_finish_decode_source(device, src_copy);
 }
 
 void
