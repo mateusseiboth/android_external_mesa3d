@@ -6,6 +6,7 @@
  */
 
 #include "nir/radv_meta_nir.h"
+#include "radv_cp_dma.h"
 #include "radv_entrypoints.h"
 #include "radv_formats.h"
 #include "radv_meta.h"
@@ -660,6 +661,154 @@ radv_meta_buffer_to_image_cs(struct radv_cmd_buffer *cmd_buffer, struct radv_met
    fixup_gfx9_cs_copy(cmd_buffer, src, dst, offset, extent, true);
 
    radv_image_view_finish(&dst_view);
+}
+
+/* On GFX9 a view of one mip level of a compressed image in an uncompressed
+ * format keeps the level 0 width, clamped to the level 0 pitch, and the
+ * hardware gets the level extent from it by halving it (see
+ * radv_image_view_init). On the small levels of an image whose block count
+ * is not a power of two, the last column or row of blocks falls outside that
+ * view. The copy into an emulated ASTC or ETC2 image writes those blocks
+ * anyway (fixup_gfx9_cs_copy), but the decode that follows read them through
+ * such a view. It read zeros there, which ASTC decodes to its magenta error
+ * color and ETC2 to black: thin magenta lines and patches on trims, edges and
+ * far geometry on Vega and Raven, which sample these small levels.
+ *
+ * When the decoded region reaches past what that view addresses, copy the
+ * blocks of the region with the image to buffer copy, which fetches the
+ * blocks outside the view itself, into a linear image in the command
+ * buffer's upload memory, and decode from that image. Every block keeps its
+ * coordinates, so the decode shaders are unchanged.
+ *
+ * Returns the linear image, to be released with
+ * radv_meta_gfx9_finish_decode_source, or VK_NULL_HANDLE when the decode can
+ * read the compressed plane in place. GFX10 and GFX11 get a view of the whole
+ * level from addrlib (nbc_view) for 2D images and GFX12 is not affected.
+ * Callers pass one layer of a 2D image.
+ */
+VkImage
+radv_meta_gfx9_copy_decode_source(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout layout,
+                                  VkFormat load_format, uint32_t mip_level, uint32_t layer, const VkOffset3D *offset,
+                                  const VkExtent3D *extent)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radeon_surf *surf = &image->planes[0].surface;
+
+   if (pdev->info.gfx_level != GFX9 || image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.mip_levels == 1)
+      return VK_NULL_HANDLE;
+
+   const uint32_t blk_w = vk_format_get_blockwidth(image->vk.format);
+   const uint32_t blk_h = vk_format_get_blockheight(image->vk.format);
+   const VkExtent3D level_extent = vk_image_mip_level_extent(&image->vk, mip_level);
+
+   /* The decoded region in blocks. The linear image starts at block (0, 0)
+    * so that the blocks keep their coordinates.
+    */
+   const uint32_t x0 = offset->x / blk_w;
+   const uint32_t y0 = offset->y / blk_h;
+   const uint32_t x1 = MIN2(DIV_ROUND_UP(offset->x + extent->width, blk_w), DIV_ROUND_UP(level_extent.width, blk_w));
+   const uint32_t y1 = MIN2(DIV_ROUND_UP(offset->y + extent->height, blk_h), DIV_ROUND_UP(level_extent.height, blk_h));
+
+   if (x1 <= x0 || y1 <= y0)
+      return VK_NULL_HANDLE;
+
+   /* The extent of the level as the hardware computes it, see fixup_gfx9_cs_copy. */
+   if (u_minify(surf->u.gfx9.base_mip_width, mip_level) >= x1 &&
+       u_minify(surf->u.gfx9.base_mip_height, mip_level) >= y1)
+      return VK_NULL_HANDLE;
+
+   const VkImageCreateInfo tmp_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = load_format,
+      .extent = {x1, y1, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_LINEAR,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+   };
+
+   VkImage tmp_h;
+   VkResult result =
+      radv_image_create(radv_device_to_handle(device), &(struct radv_image_create_info){.vk_info = &tmp_info},
+                        &device->meta_state.alloc, &tmp_h, true);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+      return VK_NULL_HANDLE;
+   }
+
+   struct radv_image *tmp = radv_image_from_handle(tmp_h);
+   const uint32_t tmp_size = align64(tmp->size, 4);
+   unsigned upload_offset;
+   void *upload_ptr;
+
+   if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, tmp_size, MAX2(tmp->alignment, 256), &upload_offset,
+                                             &upload_ptr)) {
+      radv_DestroyImage(radv_device_to_handle(device), tmp_h, &device->meta_state.alloc);
+      return VK_NULL_HANDLE;
+   }
+
+   /* The upload buffer lives as long as the command buffer and is already in
+    * its buffer list. Read it after the allocation, which can replace it.
+    */
+   tmp->bindings[0].bo = cmd_buffer->upload.upload_bo;
+   tmp->bindings[0].addr = radv_buffer_get_va(cmd_buffer->upload.upload_bo) + upload_offset;
+   tmp->bindings[0].range = tmp_size;
+
+   const VkImageSubresourceLayers subres = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .mipLevel = mip_level,
+      .baseArrayLayer = layer,
+      .layerCount = 1,
+   };
+   struct radv_meta_blit2d_surf src = radv_blit_surf_for_image_level_layer(image, layout, &subres);
+   /* Row pitch and level offset of a linear image, as in radv_GetImageSubresourceLayout. */
+   const uint32_t pitch = tmp->planes[0].surface.u.gfx9.pitch[0];
+   const uint64_t level_offset = tmp->planes[0].surface.u.gfx9.offset[0];
+
+   assert(src.bs == vk_format_get_blocksize(load_format));
+
+   struct radv_meta_blit2d_buffer dst = {
+      .addr = tmp->bindings[0].addr + level_offset,
+      .size = tmp_size - level_offset,
+      .offset = (y0 * pitch + x0) * src.bs,
+      .pitch = pitch,
+      .format = src.format,
+      .copy_flags = radv_get_copy_flags_from_bo(tmp->bindings[0].bo),
+   };
+   const VkOffset3D copy_offset = {x0, y0, 0};
+   const VkExtent3D copy_extent = {x1 - x0, y1 - y0, 1};
+
+   radv_cp_dma_wait_for_idle(cmd_buffer);
+
+   radv_meta_image_to_buffer(cmd_buffer, &src, &dst, &copy_offset, &copy_extent);
+
+   /* The copy writes with a shader and, for the blocks outside the view,
+    * with CP DMA. Both must land before the decode samples the linear image.
+    */
+   radv_cp_dma_wait_for_idle(cmd_buffer);
+   cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_CS_PARTIAL_FLUSH | RADV_CMD_FLAG_INV_VCACHE | RADV_CMD_FLAG_INV_L2;
+
+   return tmp_h;
+}
+
+void
+radv_meta_gfx9_finish_decode_source(struct radv_device *device, VkImage tmp_h)
+{
+   if (tmp_h == VK_NULL_HANDLE)
+      return;
+
+   /* The memory belongs to the command buffer's upload buffer. Unbind it so
+    * that destroying the image reports no unbind of memory it never owned.
+    */
+   struct radv_image *tmp = radv_image_from_handle(tmp_h);
+   memset(tmp->bindings, 0, sizeof(tmp->bindings));
+
+   radv_DestroyImage(radv_device_to_handle(device), tmp_h, &device->meta_state.alloc);
 }
 
 void
