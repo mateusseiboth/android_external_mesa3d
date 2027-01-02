@@ -44,8 +44,14 @@ nvc0_m2mf_transfer_rect(struct nvc0_context *nvc0,
    } else {
       src_ofst += src->y * src->pitch + src->x * cpp;
 
+      /* The pitch of a linear surface, not its width: a shared buffer has
+       * rows wider than the picture (576 pixels for a 544 pixel overlay, the
+       * display's 256 byte pitch). With the width the CPU maps of such a
+       * buffer were read and written back with rows 128 bytes short, and
+       * the picture came out as slanted stripes (#703). nv50 and nve4 take
+       * the pitch too. */
       BEGIN_NVC0(push, NVC0_M2MF(PITCH_IN), 1);
-      PUSH_DATA (push, src->width * cpp);
+      PUSH_DATA (push, src->pitch);
 
       exec |= NVC0_M2MF_EXEC_LINEAR_IN;
    }
@@ -61,7 +67,7 @@ nvc0_m2mf_transfer_rect(struct nvc0_context *nvc0,
       dst_ofst += dst->y * dst->pitch + dst->x * cpp;
 
       BEGIN_NVC0(push, NVC0_M2MF(PITCH_OUT), 1);
-      PUSH_DATA (push, dst->width * cpp);
+      PUSH_DATA (push, dst->pitch);
 
       exec |= NVC0_M2MF_EXEC_LINEAR_OUT;
    }
